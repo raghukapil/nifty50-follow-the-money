@@ -1,550 +1,475 @@
-import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { IndexKey, IndexMeta, SectorFlow, StockFlow } from "../types";
-import { formatCr, formatPct, formatPrice } from "../utils/format";
+import React, { useEffect, useMemo, useRef } from "react";
+import { SectorFlow, StockFlow } from "../types";
 
 interface FlowFieldProps {
-  selectedIndex: IndexKey;
-  availableIndices: IndexMeta[];
-  marketStatus: string;
-  totalStocks: number;
-  buyPressure: number;
-  sellPressure: number;
-  netFlowCr: number;
+  indexLabel: string;
   sectors: SectorFlow[];
   stocks: StockFlow[];
-  allStocks: StockFlow[];
-  selectedSector: string;
-  onSelectIndex: (index: IndexKey) => void;
-  onSelectSector: (sector: string) => void;
-  onSelectStock: (symbol: string) => void;
+  focusSector: string | null;
+  selectedSymbol: string | null;
+  isPaused: boolean;
+  replayNonce: number;
+  onToggleSector: (sector: string) => void;
+  onToggleStock: (symbol: string) => void;
 }
 
-interface Particle {
-  pathNode: SVGPathElement;
-  len: number;
-  dot: SVGCircleElement;
-  t: number;
-  speed: number;
+interface Edge {
+  key: string;
+  sec: string;
+  stIdx: number | null;
+  x0: number;
+  y0: number;
+  x1: number;
+  y1: number;
+  f: number;
+  M: number;
+  big: boolean;
 }
 
-const SVG_NS = "http://www.w3.org/2000/svg";
-const INFLOW_COLOR = "#2e795b";
-const OUTFLOW_COLOR = "#b74832";
+interface CanvasColors {
+  inCol: string;
+  outCol: string;
+  ink: string;
+  mute: string;
+  panel: string;
+  hi: string;
+  dark: boolean;
+}
 
-function bezierLink(x1: number, y1: number, x2: number, y2: number): string {
-  const mx = (x1 + x2) / 2;
-  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} C ${mx.toFixed(1)} ${y1.toFixed(1)} ${mx.toFixed(1)} ${y2.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+function fmtFlow(n: number): string {
+  const sign = n >= 0 ? "+" : "−";
+  const abs = Math.abs(n);
+  return `${sign}₹${abs.toLocaleString("en-IN", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  })} Cr`;
 }
 
 export default function FlowField({
-  selectedIndex,
-  availableIndices,
-  marketStatus,
-  totalStocks,
-  buyPressure,
-  sellPressure,
-  netFlowCr,
+  indexLabel,
   sectors,
   stocks,
-  allStocks,
-  selectedSector,
-  onSelectIndex,
-  onSelectSector,
-  onSelectStock,
+  focusSector,
+  selectedSymbol,
+  isPaused,
+  replayNonce,
+  onToggleSector,
+  onToggleStock,
 }: FlowFieldProps) {
-  const isMarketLive = marketStatus === "LIVE";
-  const [weightMode, setWeightMode] = useState<"flow" | "value">("flow");
-  const [isPaused, setIsPaused] = useState(!isMarketLive);
-  const [hoveredTarget, setHoveredTarget] = useState<string | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
 
-  useEffect(() => {
-    setIsPaused(!isMarketLive);
-  }, [isMarketLive]);
-
-  const bodyRef = useRef<HTMLDivElement | null>(null);
-  const hubRef = useRef<HTMLDivElement | null>(null);
-  const svgRef = useRef<SVGSVGElement | null>(null);
-  const particlesRef = useRef<Particle[]>([]);
-  const pausedRef = useRef(isPaused);
-  const hoveredRef = useRef<string | null>(null);
-
-  pausedRef.current = isPaused;
-  hoveredRef.current = hoveredTarget;
-
-  const isSectorMode = selectedSector !== "ALL";
-
-  const sectorTurnoverMap = useMemo(() => {
-    const map = new Map<string, number>();
-    let totalTurnover = 0;
-    allStocks.forEach((s) => {
-      totalTurnover += s.traded_value_cr;
-      map.set(s.sector, (map.get(s.sector) ?? 0) + s.traded_value_cr);
-    });
-    return { map, totalTurnover: Math.max(totalTurnover, 1) };
-  }, [allStocks]);
-
-  const activeSectorObj = useMemo(
-    () => (isSectorMode ? sectors.find((s) => s.name === selectedSector) ?? null : null),
-    [isSectorMode, sectors, selectedSector]
-  );
-
-  const rightSectors = useMemo(() => {
-    const list = [...sectors];
-    if (weightMode === "value") {
-      list.sort(
-        (a, b) =>
-          (sectorTurnoverMap.map.get(b.name) ?? 0) -
-          (sectorTurnoverMap.map.get(a.name) ?? 0)
-      );
-    }
-    return list.slice(0, 6);
-  }, [sectors, weightMode, sectorTurnoverMap]);
-
-  const rightStocks = useMemo(() => stocks.slice(0, 8), [stocks]);
-
-  const applyHighlight = () => {
-    const svg = svgRef.current;
-    if (!svg) return;
-    const h = hoveredRef.current;
-
-    svg.querySelectorAll<SVGPathElement>("path[data-target-id]").forEach((path) => {
-      const targetId = path.getAttribute("data-target-id");
-      const baseW = Number(path.getAttribute("data-base-w") || "2");
-      if (!h) {
-        path.setAttribute("stroke-opacity", "0.52");
-        path.setAttribute("stroke-width", baseW.toFixed(2));
-      } else if (targetId === h) {
-        path.setAttribute("stroke-opacity", "0.95");
-        path.setAttribute("stroke-width", (baseW + 1.2).toFixed(2));
-      } else {
-        path.setAttribute("stroke-opacity", "0.10");
-        path.setAttribute("stroke-width", baseW.toFixed(2));
-      }
-    });
-
-    svg.querySelectorAll<SVGCircleElement>("circle[data-target-id]").forEach((dot) => {
-      const targetId = dot.getAttribute("data-target-id");
-      dot.style.opacity = !h ? "0.95" : targetId === h ? "1" : "0.10";
-    });
-  };
-
-  useEffect(() => {
-    applyHighlight();
-  }, [hoveredTarget, selectedSector]);
-
-  const rebuildLinks = () => {
-    const body = bodyRef.current;
-    const hub = hubRef.current;
-    const svg = svgRef.current;
-    if (!body || !hub || !svg) return;
-
-    const rect = body.getBoundingClientRect();
-    if (rect.width < 580 || rect.height === 0) {
-      while (svg.firstChild) svg.removeChild(svg.firstChild);
-      particlesRef.current = [];
-      return;
+  // Keep the canvas clean & uncluttered:
+  // - Focused: 1 sector + up to 12 of its strongest stocks
+  // - Overview: top 5 sectors by |net_flow_cr|, with 2-3 top stocks grouped contiguously per sector (max 12 stocks)
+  const { canvasSectors, canvasStocks } = useMemo(() => {
+    if (focusSector) {
+      const secObj = sectors.find((s) => s.name === focusSector);
+      const secStocks = [...stocks]
+        .filter((s) => s.sector === focusSector)
+        .sort((a, b) => Math.abs(b.est_flow_cr) - Math.abs(a.est_flow_cr))
+        .slice(0, 12);
+      return {
+        canvasSectors: secObj ? [secObj] : [],
+        canvasStocks: secStocks,
+      };
     }
 
-    svg.setAttribute("viewBox", `0 0 ${rect.width} ${rect.height}`);
-    while (svg.firstChild) svg.removeChild(svg.firstChild);
+    const topSecs = [...sectors]
+      .filter((sec) => stocks.some((st) => st.sector === sec.name))
+      .sort((a, b) => Math.abs(b.net_flow_cr) - Math.abs(a.net_flow_cr))
+      .slice(0, 5);
 
-    const hubRect = hub.getBoundingClientRect();
-    const x1 = hubRect.right - rect.left + 2;
-    const y1 = hubRect.top + hubRect.height / 2 - rect.top;
-
-    const edgeGroup = document.createElementNS(SVG_NS, "g");
-    const particleGroup = document.createElementNS(SVG_NS, "g");
-    svg.appendChild(edgeGroup);
-    svg.appendChild(particleGroup);
-
-    const nextParticles: Particle[] = [];
-    const targetEls = body.querySelectorAll<HTMLElement>("[data-right-id]");
-
-    const maxMetric = isSectorMode
-      ? Math.max(
-          ...rightStocks.map((s) =>
-            weightMode === "value" ? s.traded_value_cr : Math.abs(s.est_flow_cr)
-          ),
-          1
-        )
-      : Math.max(
-          ...rightSectors.map((sec) =>
-            weightMode === "value"
-              ? sectorTurnoverMap.map.get(sec.name) ?? 0
-              : Math.abs(sec.net_flow_cr)
-          ),
-          1
-        );
-
-    targetEls.forEach((el) => {
-      const id = el.dataset.rightId;
-      const isIn = el.dataset.rightDir === "INFLOW";
-      const metric = Number(el.dataset.rightMetric || "1");
-      if (!id) return;
-
-      const r = el.getBoundingClientRect();
-      const x2 = r.left - rect.left - 2;
-      const y2 = r.top + r.height / 2 - rect.top;
-
-      const color = isIn ? INFLOW_COLOR : OUTFLOW_COLOR;
-      const ratio = Math.min(1, metric / maxMetric);
-      const baseW = 1.7 + ratio * 2.6;
-
-      const pathNode = document.createElementNS(SVG_NS, "path");
-      pathNode.setAttribute("d", bezierLink(x1, y1, x2, y2));
-      pathNode.setAttribute("fill", "none");
-      pathNode.setAttribute("stroke", color);
-      pathNode.setAttribute("stroke-width", baseW.toFixed(2));
-      pathNode.setAttribute("stroke-opacity", "0.52");
-      pathNode.setAttribute("stroke-linecap", "round");
-      pathNode.setAttribute("data-base-w", baseW.toFixed(2));
-      pathNode.setAttribute("data-target-id", id);
-      pathNode.style.transition = "stroke-opacity 150ms ease, stroke-width 150ms ease";
-      edgeGroup.appendChild(pathNode);
-
-      [
-        [x1, y1],
-        [x2, y2],
-      ].forEach(([cx, cy]) => {
-        const anchor = document.createElementNS(SVG_NS, "circle");
-        anchor.setAttribute("cx", cx.toFixed(1));
-        anchor.setAttribute("cy", cy.toFixed(1));
-        anchor.setAttribute("r", "2.6");
-        anchor.setAttribute("fill", color);
-        anchor.setAttribute("data-target-id", id);
-        edgeGroup.appendChild(anchor);
-      });
-
-      const len = pathNode.getTotalLength();
-      if (len <= 0) return;
-
-      const count = 2 + Math.round(ratio);
-      const speed = 0.0026 + ratio * 0.0024;
-      for (let i = 0; i < count; i++) {
-        const dot = document.createElementNS(SVG_NS, "circle");
-        dot.setAttribute("r", (2.6 + ratio * 1.4).toFixed(2));
-        dot.setAttribute("fill", color);
-        dot.setAttribute("stroke", "#fcfbf7");
-        dot.setAttribute("stroke-width", "1.1");
-        dot.setAttribute("data-target-id", id);
-        particleGroup.appendChild(dot);
-        nextParticles.push({
-          pathNode,
-          len,
-          dot,
-          t: (i / count + (isIn ? 0 : 0.5)) % 1,
-          speed,
-        });
-      }
-    });
-
-    for (const p of nextParticles) {
-      const pt = p.pathNode.getPointAtLength(p.t * p.len);
-      p.dot.setAttribute("cx", pt.x.toFixed(1));
-      p.dot.setAttribute("cy", pt.y.toFixed(1));
+    const perSectorCap = topSecs.length <= 3 ? 4 : 2;
+    const groupedStocks: StockFlow[] = [];
+    for (const sec of topSecs) {
+      const inSec = [...stocks]
+        .filter((st) => st.sector === sec.name)
+        .sort((a, b) => Math.abs(b.est_flow_cr) - Math.abs(a.est_flow_cr))
+        .slice(0, perSectorCap);
+      groupedStocks.push(...inSec);
     }
 
-    particlesRef.current = nextParticles;
-    applyHighlight();
-  };
+    return {
+      canvasSectors: topSecs,
+      canvasStocks: groupedStocks.slice(0, 12),
+    };
+  }, [stocks, sectors, focusSector]);
 
-  useLayoutEffect(() => {
-    const raf = requestAnimationFrame(rebuildLinks);
-    return () => cancelAnimationFrame(raf);
-  }, [isSectorMode, rightSectors, rightStocks, weightMode, selectedSector]);
+  const stateRef = useRef({
+    indexLabel,
+    sectors: canvasSectors,
+    stocks: canvasStocks,
+    focusSector,
+    selectedSymbol,
+    isPaused,
+    cur: canvasStocks.map((s) => s.est_flow_cr),
+    tgt: canvasStocks.map((s) => s.est_flow_cr),
+    particles: {} as Record<string, number[]>,
+    layout: {
+      W: 0,
+      H: 0,
+      xi: 92,
+      xs: 400,
+      xr: 700,
+      sy: {} as Record<string, number>,
+      stY: [] as number[],
+    },
+    colors: {
+      inCol: "#38F0C8",
+      outCol: "#FF6B81",
+      ink: "#E4F4F1",
+      mute: "#82A7B0",
+      panel: "#0C2631",
+      hi: "#FFD166",
+      dark: true,
+    } as CanvasColors,
+  });
+
+  // Sync latest props into mutable ref for smooth 60fps loop
+  useEffect(() => {
+    const st = stateRef.current;
+    const prevBySym = new Map<string, number>();
+    st.stocks.forEach((s, idx) => {
+      prevBySym.set(s.symbol, st.cur[idx] ?? s.est_flow_cr);
+    });
+
+    st.indexLabel = indexLabel;
+    st.sectors = canvasSectors;
+    st.stocks = canvasStocks;
+    st.focusSector = focusSector;
+    st.selectedSymbol = selectedSymbol;
+    st.isPaused = isPaused;
+    st.tgt = canvasStocks.map((s) => s.est_flow_cr);
+    st.cur = canvasStocks.map((s) => prevBySym.get(s.symbol) ?? 0);
+  }, [indexLabel, canvasSectors, canvasStocks, focusSector, selectedSymbol, isPaused]);
+
+  // Reset easing on replay
+  useEffect(() => {
+    if (replayNonce === 0) return;
+    const st = stateRef.current;
+    st.cur = st.stocks.map(() => 0);
+    st.particles = {};
+  }, [replayNonce]);
 
   useEffect(() => {
-    const body = bodyRef.current;
-    if (!body) return;
-    const ro = new ResizeObserver(() => rebuildLinks());
-    ro.observe(body);
-    return () => ro.disconnect();
-  }, [isSectorMode, rightSectors, rightStocks, weightMode]);
+    const cv = canvasRef.current;
+    if (!cv) return;
+    const ctx = cv.getContext("2d");
+    if (!ctx) return;
 
-  useEffect(() => {
-    let rafId = 0;
-    const tick = () => {
-      if (!pausedRef.current && !document.hidden) {
-        for (const p of particlesRef.current) {
-          p.t = (p.t + p.speed) % 1;
-          const pt = p.pathNode.getPointAtLength(p.t * p.len);
-          p.dot.setAttribute("cx", pt.x.toFixed(1));
-          p.dot.setAttribute("cy", pt.y.toFixed(1));
+    const rm = window.matchMedia("(prefers-reduced-motion: reduce)");
+    const lightMq = window.matchMedia("(prefers-color-scheme: light)");
+
+    const readColors = () => {
+      const cs = getComputedStyle(document.documentElement);
+      const getVar = (name: string) => cs.getPropertyValue(name).trim();
+      stateRef.current.colors = {
+        inCol: getVar("--in") || "#38F0C8",
+        outCol: getVar("--out") || "#FF6B81",
+        ink: getVar("--ink") || "#E4F4F1",
+        mute: getVar("--mute") || "#82A7B0",
+        panel: getVar("--panel") || "#0C2631",
+        hi: getVar("--hi") || "#FFD166",
+        dark: !lightMq.matches,
+      };
+    };
+
+    const resize = () => {
+      const r = cv.getBoundingClientRect();
+      const dpr = window.devicePixelRatio || 1;
+      cv.width = Math.max(1, Math.floor(r.width * dpr));
+      cv.height = Math.max(1, Math.floor(r.height * dpr));
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+      stateRef.current.layout.W = r.width;
+      stateRef.current.layout.H = r.height;
+      readColors();
+    };
+
+    const ro = new ResizeObserver(resize);
+    ro.observe(cv);
+    lightMq.addEventListener("change", readColors);
+    resize();
+
+    const pick = (ev: PointerEvent | MouseEvent) => {
+      const r = cv.getBoundingClientRect();
+      const x = ev.clientX - r.left;
+      const y = ev.clientY - r.top;
+      const { sectors: secs, stocks: stks, layout: L } = stateRef.current;
+
+      for (const s of secs) {
+        const sy = L.sy[s.name];
+        if (sy !== undefined && Math.hypot(x - L.xs, y - sy) < 24) {
+          return { sec: s.name };
         }
       }
-      rafId = requestAnimationFrame(tick);
+      if (x > L.xs + 50) {
+        let best = -1;
+        let bestDist = 18;
+        L.stY.forEach((sy, idx) => {
+          const d = Math.abs(sy - y);
+          if (d < bestDist) {
+            bestDist = d;
+            best = idx;
+          }
+        });
+        if (best >= 0 && stks[best]) {
+          return { sym: stks[best].symbol };
+        }
+      }
+      return null;
     };
-    rafId = requestAnimationFrame(tick);
-    return () => cancelAnimationFrame(rafId);
-  }, []);
 
-  const hubIsInflow = isSectorMode
-    ? (activeSectorObj?.net_flow_cr ?? 0) >= 0
-    : netFlowCr >= 0;
+    const onPointerMove = (ev: PointerEvent) => {
+      cv.style.cursor = pick(ev) ? "pointer" : "default";
+    };
+
+    const onClick = (ev: MouseEvent) => {
+      const hit = pick(ev);
+      if (!hit) return;
+      if ("sec" in hit && hit.sec) {
+        onToggleSector(hit.sec);
+      } else if ("sym" in hit && hit.sym) {
+        onToggleStock(hit.sym);
+      }
+    };
+
+    cv.addEventListener("pointermove", onPointerMove);
+    cv.addEventListener("click", onClick);
+
+    let rafId = 0;
+    const drawFrame = () => {
+      const st = stateRef.current;
+      const { layout: L, colors: C, sectors: secs, stocks: stks } = st;
+      const W = L.W;
+      const H = L.H;
+
+      // Ease values smoothly toward target
+      const ease = rm.matches ? 1 : 0.045;
+      for (let i = 0; i < st.cur.length; i++) {
+        st.cur[i] += (st.tgt[i] - st.cur[i]) * ease;
+      }
+
+      if (W > 0 && H > 0 && stks.length > 0 && secs.length > 0) {
+        const sm = W < 600;
+        L.xi = sm ? 46 : 92;
+        L.xs = W * (sm ? 0.45 : 0.48);
+        L.xr = W - (sm ? 82 : 136);
+
+        const n = stks.length;
+        const top = 34;
+        const gap = n > 1 ? (H - top - 52) / (n - 1) : 0;
+        L.stY = stks.map((_, i) => (n === 1 ? H / 2 : top + i * gap));
+
+        const secCurMap = new Map<string, number>();
+        const secTgtMap = new Map<string, number>();
+        secs.forEach((s) => {
+          secCurMap.set(s.name, 0);
+          secTgtMap.set(s.name, 0);
+        });
+        stks.forEach((d, i) => {
+          secCurMap.set(d.sector, (secCurMap.get(d.sector) ?? 0) + (st.cur[i] ?? 0));
+          secTgtMap.set(d.sector, (secTgtMap.get(d.sector) ?? 0) + (st.tgt[i] ?? 0));
+        });
+
+        L.sy = {};
+        secs.forEach((s) => {
+          const ys = L.stY.filter((_, i) => stks[i].sector === s.name);
+          L.sy[s.name] = ys.length ? ys.reduce((a, b) => a + b, 0) / ys.length : H / 2;
+        });
+
+        const idxM = Math.max(...secs.map((s) => Math.abs(secTgtMap.get(s.name) ?? 0)), 1);
+        const stM = Math.max(...st.tgt.map(Math.abs), 1);
+
+        const edges: Edge[] = [];
+        secs.forEach((s) => {
+          edges.push({
+            key: `sec:${s.name}`,
+            sec: s.name,
+            stIdx: null,
+            x0: L.xi + (sm ? 30 : 54),
+            y0: H / 2,
+            x1: L.xs,
+            y1: L.sy[s.name],
+            f: secCurMap.get(s.name) ?? 0,
+            M: idxM,
+            big: true,
+          });
+        });
+        stks.forEach((d, i) => {
+          edges.push({
+            key: `st:${d.symbol}`,
+            sec: d.sector,
+            stIdx: i,
+            x0: L.xs,
+            y0: L.sy[d.sector],
+            x1: L.xr,
+            y1: L.stY[i],
+            f: st.cur[i] ?? 0,
+            M: stM,
+            big: false,
+          });
+        });
+
+        ctx.clearRect(0, 0, W, H);
+        ctx.textBaseline = "middle";
+
+        const selIdx = st.selectedSymbol
+          ? stks.findIndex((d) => d.symbol === st.selectedSymbol)
+          : -1;
+
+        for (const e of edges) {
+          const pos = e.f >= 0;
+          const col = pos ? C.inCol : C.outCol;
+          const dx = e.x1 - e.x0;
+          const q = Math.sqrt(Math.min(1, Math.abs(e.f) / e.M));
+
+          let al = 1;
+          if (st.focusSector && e.sec !== st.focusSector) al = 0.1;
+          if (selIdx >= 0) {
+            const matchesSel =
+              e.stIdx === selIdx || (e.stIdx === null && e.sec === stks[selIdx].sector);
+            al = matchesSel ? 1 : Math.min(al, 0.12);
+          }
+
+          const lw = 1 + (e.big ? 12 : 7) * q;
+          ctx.globalCompositeOperation = "source-over";
+          ctx.globalAlpha = 0.18 * al;
+          ctx.strokeStyle = col;
+          ctx.lineWidth = lw;
+          ctx.lineCap = "round";
+          ctx.beginPath();
+          ctx.moveTo(e.x0, e.y0);
+          ctx.bezierCurveTo(e.x0 + dx / 2, e.y0, e.x1 - dx / 2, e.y1, e.x1, e.y1);
+          ctx.stroke();
+
+          const pCount = Math.round((e.big ? 18 : 9) * q) + (Math.abs(e.f) > 0.5 ? 1 : 0);
+          const pArr = st.particles[e.key] || (st.particles[e.key] = []);
+          while (pArr.length < pCount) pArr.push(Math.random());
+          pArr.length = pCount;
+
+          ctx.fillStyle = col;
+          ctx.globalAlpha = 0.95 * al;
+          ctx.globalCompositeOperation = C.dark ? "lighter" : "source-over";
+          const shouldMove = !st.isPaused && !rm.matches && !document.hidden;
+
+          for (let k = 0; k < pCount; k++) {
+            if (shouldMove) {
+              pArr[k] = (pArr[k] + (pos ? 1 : -1) * (0.0022 + 0.0016 * (k % 4)) + 1) % 1;
+            }
+            const t = pArr[k];
+            const u = 1 - t;
+            const x =
+              u * u * u * e.x0 +
+              3 * u * u * t * (e.x0 + dx / 2) +
+              3 * u * t * t * (e.x1 - dx / 2) +
+              t * t * t * e.x1;
+            const y =
+              u * u * u * e.y0 +
+              3 * u * u * t * e.y0 +
+              3 * u * t * t * e.y1 +
+              t * t * t * e.y1;
+            ctx.beginPath();
+            ctx.arc(x, y, 1.3 + lw * 0.16, 0, Math.PI * 2);
+            ctx.fill();
+          }
+        }
+
+        ctx.globalCompositeOperation = "source-over";
+        ctx.globalAlpha = 1;
+
+        // Index Node (left)
+        const iw = sm ? 68 : 112;
+        const cx = L.xi + (sm ? 8 : 0);
+        ctx.fillStyle = C.panel;
+        ctx.strokeStyle = C.inCol;
+        ctx.lineWidth = 1.5;
+        ctx.beginPath();
+        ctx.roundRect(cx - iw / 2, H / 2 - 30, iw, 60, 12);
+        ctx.fill();
+        ctx.stroke();
+
+        ctx.fillStyle = C.ink;
+        ctx.textAlign = "center";
+        ctx.font = `700 ${sm ? 11 : 13}px "Bricolage Grotesque", system-ui`;
+        ctx.fillText(st.indexLabel, cx, H / 2 - 8);
+
+        const net = st.cur.reduce((a, b) => a + b, 0);
+        ctx.fillStyle = net >= 0 ? C.inCol : C.outCol;
+        ctx.font = `600 ${sm ? 10 : 12}px "Bricolage Grotesque", system-ui`;
+        ctx.fillText(fmtFlow(net).replace(" Cr", "Cr"), cx, H / 2 + 10);
+
+        // Sector Nodes (middle)
+        secs.forEach((s) => {
+          const v = secCurMap.get(s.name) ?? 0;
+          const y = L.sy[s.name];
+          const on = st.focusSector === s.name;
+          ctx.fillStyle = C.panel;
+          ctx.strokeStyle = on ? C.hi : v >= 0 ? C.inCol : C.outCol;
+          ctx.lineWidth = on ? 3 : 2;
+          ctx.beginPath();
+          ctx.arc(L.xs, y, 8, 0, Math.PI * 2);
+          ctx.fill();
+          ctx.stroke();
+
+          ctx.textAlign = "center";
+          ctx.fillStyle = C.ink;
+          ctx.font = `600 ${sm ? 11 : 13}px "Bricolage Grotesque", system-ui`;
+          ctx.fillText(s.name, L.xs, y - 22);
+          ctx.fillStyle = v >= 0 ? C.inCol : C.outCol;
+          ctx.fillText(fmtFlow(v), L.xs, y + 22);
+        });
+
+        // Stock Nodes (right)
+        ctx.textAlign = "left";
+        stks.forEach((d, i) => {
+          const y = L.stY[i];
+          const v = st.cur[i] ?? 0;
+          const dim =
+            (st.focusSector && d.sector !== st.focusSector) ||
+            (selIdx >= 0 && selIdx !== i && d.sector !== stks[selIdx].sector);
+          ctx.globalAlpha = dim ? 0.3 : 1;
+          ctx.fillStyle = v >= 0 ? C.inCol : C.outCol;
+          ctx.beginPath();
+          ctx.arc(L.xr, y, selIdx === i ? 6 : 3.5, 0, Math.PI * 2);
+          ctx.fill();
+
+          ctx.fillStyle = C.ink;
+          ctx.font = `${selIdx === i ? 800 : 600} ${sm ? 10 : 12}px "Bricolage Grotesque", system-ui`;
+          ctx.fillText(d.symbol, L.xr + 10, y - (sm ? 0 : 6));
+          if (!sm) {
+            ctx.fillStyle = C.mute;
+            ctx.font = '400 11px "Bricolage Grotesque", system-ui';
+            ctx.fillText(fmtFlow(v).replace(" Cr", "Cr"), L.xr + 10, y + 7);
+          }
+        });
+        ctx.globalAlpha = 1;
+      }
+
+      rafId = requestAnimationFrame(drawFrame);
+    };
+
+    rafId = requestAnimationFrame(drawFrame);
+
+    return () => {
+      cancelAnimationFrame(rafId);
+      ro.disconnect();
+      lightMq.removeEventListener("change", readColors);
+      cv.removeEventListener("pointermove", onPointerMove);
+      cv.removeEventListener("click", onClick);
+    };
+  }, [onToggleSector, onToggleStock]);
 
   return (
-    <section className="flow-panel">
-      <div className="panel-head">
-        <div>
-          <div className="panel-title">The flow field</div>
-          <div className="panel-sub">
-            {isSectorMode
-              ? `Showing ${selectedSector} flow into its constituent stocks. Click a stock for depth or return to ${selectedIndex}.`
-              : `${selectedIndex} flow into sectors. Click any sector here or in the heatmap below to drill into its stocks.`}
-          </div>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
-          <select
-            className="select-pill"
-            value={selectedIndex}
-            onChange={(e) => {
-              setHoveredTarget(null);
-              onSelectIndex(e.target.value as IndexKey);
-            }}
-            aria-label="Select index for flow field"
-          >
-            {availableIndices.map((idx) => (
-              <option key={idx.key} value={idx.key}>
-                {idx.label}
-              </option>
-            ))}
-          </select>
-          <button
-            type="button"
-            className="pill-btn"
-            onClick={() => setIsPaused((p) => !p)}
-            title={isMarketLive ? "Toggle flow animation" : "Market closed (09:15–15:30 IST); flow paused automatically"}
-          >
-            {isPaused ? (isMarketLive ? "Resume flow" : "Market closed · Resume") : "Pause flow"}
-          </button>
-          <div className="switch">
-            <button
-              type="button"
-              className={weightMode === "flow" ? "active" : ""}
-              onClick={() => setWeightMode("flow")}
-            >
-              Net flow
-            </button>
-            <button
-              type="button"
-              className={weightMode === "value" ? "active" : ""}
-              onClick={() => setWeightMode("value")}
-            >
-              Traded value
-            </button>
-          </div>
-        </div>
+    <div className="field">
+      <canvas
+        ref={canvasRef}
+        aria-label="Animated flow of money from the index to sectors to stocks"
+        role="img"
+      />
+      <div className="hint">
+        Tap a sector or stock to follow its current
+        {isPaused ? " · Flow paused (market closed)" : ""}
       </div>
-
-      <div ref={bodyRef} className="flow-body">
-        <svg
-          ref={svgRef}
-          className="mapping-svg"
-          aria-label={
-            isSectorMode
-              ? `Animated flow from ${selectedSector} to stocks`
-              : `Animated flow from ${selectedIndex} index to sectors`
-          }
-        />
-
-        {/* Left Column: Index (overview) OR Selected Sector (drill-down) */}
-        <div className="flow-col">
-          <div className="col-head">{isSectorMode ? "Selected sector" : "Index · net flow"}</div>
-          <div className="hub-slot">
-            <div ref={hubRef} className={`hub-card ${hubIsInflow ? "inflow" : "outflow"}`}>
-              <div className="hub-kicker">
-                {isSectorMode ? "SECTOR DRILL-DOWN" : "BENCHMARK INDEX"}
-              </div>
-              <div className="hub-name">{isSectorMode ? selectedSector : selectedIndex}</div>
-              <div className={`hub-flow-val mono ${hubIsInflow ? "inflow" : "outflow"}`}>
-                {isSectorMode
-                  ? formatCr(activeSectorObj?.net_flow_cr ?? 0)
-                  : formatCr(netFlowCr)}
-              </div>
-              <div className="hub-meta mono">
-                {isSectorMode ? (
-                  <>
-                    <div>{activeSectorObj?.stock_count ?? rightStocks.length} stocks</div>
-                    <div className={(activeSectorObj?.avg_change_pct ?? 0) >= 0 ? "inflow" : "outflow"}>
-                      {formatPct(activeSectorObj?.avg_change_pct ?? 0)} avg
-                    </div>
-                  </>
-                ) : (
-                  <>
-                    <div>{totalStocks} stocks tracked</div>
-                    <div>
-                      <span className="inflow">▲ {buyPressure} buy</span> ·{" "}
-                      <span className="outflow">▼ {sellPressure} sell</span>
-                    </div>
-                  </>
-                )}
-              </div>
-              {isSectorMode && (
-                <button
-                  type="button"
-                  className="pill-btn"
-                  style={{ marginTop: 12, width: "100%" }}
-                  onClick={() => {
-                    setHoveredTarget(null);
-                    onSelectSector("ALL");
-                  }}
-                >
-                  ← Back to {selectedIndex}
-                </button>
-              )}
-            </div>
-          </div>
-        </div>
-
-        {/* Middle Column: Clean Flow Field Grid */}
-        <div className="river">
-          <div className="col-head">
-            Money flow paths{isSectorMode ? ` · ${selectedSector}` : ` · ${selectedIndex}`}
-          </div>
-          <div className="river-note">
-            {isPaused
-              ? isMarketLive
-                ? "FLOW PAUSED"
-                : "MARKET CLOSED · FLOW PAUSED"
-              : isSectorMode
-                ? hoveredTarget
-                  ? `TRACING ${selectedSector} → ${hoveredTarget}`
-                  : `${selectedSector} → STOCKS`
-                : hoveredTarget
-                  ? `${selectedIndex} → ${hoveredTarget}`
-                  : "INDEX → SECTORS"}
-          </div>
-        </div>
-
-        {/* Right Column: Sectors (overview) OR Stocks (drill-down) */}
-        <div className="flow-col">
-          <div className="col-head">
-            {isSectorMode ? `${selectedSector} · stocks` : "Sectors · net flow"}
-          </div>
-
-          {!isSectorMode ? (
-            <div className="sector-list">
-              {rightSectors.map((sec) => {
-                const secTurnover = sectorTurnoverMap.map.get(sec.name) ?? 0;
-                const sharePct = (secTurnover / sectorTurnoverMap.totalTurnover) * 100;
-                const isIn = sec.net_flow_cr >= 0;
-                const isChosen = hoveredTarget === sec.name;
-                const isDimmed = Boolean(hoveredTarget && hoveredTarget !== sec.name);
-                const metric = weightMode === "value" ? secTurnover : Math.abs(sec.net_flow_cr);
-                return (
-                  <div
-                    key={sec.name}
-                    data-right-id={sec.name}
-                    data-right-dir={isIn ? "INFLOW" : "OUTFLOW"}
-                    data-right-metric={metric}
-                    className={`sector-row ${isChosen ? "chosen" : ""} ${isDimmed ? "dimmed" : ""}`}
-                    onMouseEnter={() => setHoveredTarget(sec.name)}
-                    onMouseLeave={() => setHoveredTarget(null)}
-                    onClick={() => {
-                      setHoveredTarget(null);
-                      onSelectSector(sec.name);
-                    }}
-                  >
-                    <i
-                      className="sector-mark"
-                      style={{ background: isIn ? INFLOW_COLOR : OUTFLOW_COLOR }}
-                    />
-                    <div>
-                      <div className="sector-name">{sec.name}</div>
-                      <div className="sector-meta">
-                        {sec.stock_count} stocks · {sharePct.toFixed(1)}% of value
-                      </div>
-                    </div>
-                    <div>
-                      <div className={`sector-value mono ${isIn ? "inflow" : "outflow"}`}>
-                        {formatCr(sec.net_flow_cr).replace(" Cr", "")}
-                      </div>
-                      <div className="sector-pct mono">{formatPct(sec.avg_change_pct)}</div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-          ) : (
-            <div className="stock-list">
-              {rightStocks.length === 0 ? (
-                <div className="empty-state" style={{ padding: "24px 8px" }}>
-                  No matching stocks in {selectedSector}.
-                </div>
-              ) : (
-                rightStocks.map((st) => {
-                  const isIn = st.direction === "INFLOW";
-                  const isChosen = hoveredTarget === st.symbol;
-                  const isDimmed = Boolean(hoveredTarget && hoveredTarget !== st.symbol);
-                  const metric = weightMode === "value" ? st.traded_value_cr : Math.abs(st.est_flow_cr);
-                  return (
-                    <div
-                      key={st.symbol}
-                      data-right-id={st.symbol}
-                      data-right-dir={st.direction}
-                      data-right-metric={metric}
-                      className={`stock-row ${isIn ? "" : "neg"} ${isChosen ? "chosen" : ""} ${isDimmed ? "dimmed" : ""}`}
-                      onMouseEnter={() => setHoveredTarget(st.symbol)}
-                      onMouseLeave={() => setHoveredTarget(null)}
-                      onClick={() => onSelectStock(st.symbol)}
-                    >
-                      <div>
-                        <div className="stock-name">{st.symbol}</div>
-                        <div className="stock-sector">
-                          {st.sector} · {formatPrice(st.price)}
-                        </div>
-                      </div>
-                      <div className="stock-numbers">
-                        <span className={st.change_pct >= 0 ? "inflow" : "outflow"}>
-                          {formatPct(st.change_pct)}
-                        </span>
-                        <div className={`stock-flow ${isIn ? "inflow" : "outflow"}`}>
-                          {formatCr(st.est_flow_cr)}
-                        </div>
-                      </div>
-                      <div className="bar">
-                        <i style={{ width: `${st.pressure_pct}%` }} />
-                      </div>
-                    </div>
-                  );
-                })
-              )}
-            </div>
-          )}
-        </div>
-      </div>
-
-      <div className="flow-bottom">
-        <div className="legend">
-          <span>
-            <i style={{ background: INFLOW_COLOR }} />
-            Inflow path
-          </span>
-          <span>
-            <i style={{ background: OUTFLOW_COLOR }} />
-            Outflow path
-          </span>
-        </div>
-        <div style={{ display: "flex", alignItems: "center", gap: 10 }}>
-          {isSectorMode && (
-            <button
-              type="button"
-              className="pill-btn"
-              onClick={() => {
-                setHoveredTarget(null);
-                onSelectSector("ALL");
-              }}
-            >
-              ← All sectors ({selectedIndex})
-            </button>
-          )}
-          <span>
-            {isSectorMode
-              ? "Hover a stock to trace its path · click stock for depth"
-              : "Click any sector to view Sector → Stocks flow"}
-          </span>
-        </div>
-      </div>
-    </section>
+    </div>
   );
 }

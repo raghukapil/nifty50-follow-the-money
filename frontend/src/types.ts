@@ -59,6 +59,33 @@ export interface FlowSnapshot {
   indices?: Record<string, FlowSnapshot>;
 }
 
+export interface FiiDiiDailyRecord {
+  date: string;
+  fii_buy: number;
+  fii_sell: number;
+  fii_net: number;
+  dii_buy: number;
+  dii_sell: number;
+  dii_net: number;
+  total_buy: number;
+  total_sell: number;
+  total_net: number;
+  source?: string;
+}
+
+export interface FiiDiiTotals {
+  days: number;
+  fii_buy: number;
+  fii_sell: number;
+  fii_net: number;
+  dii_buy: number;
+  dii_sell: number;
+  dii_net: number;
+  total_buy: number;
+  total_sell: number;
+  total_net: number;
+}
+
 export interface InstitutionalSummary {
   fii_dii_cash: Array<{
     category?: string;
@@ -67,7 +94,10 @@ export interface InstitutionalSummary {
     netValue?: string | number;
     date?: string;
   }>;
+  history?: FiiDiiDailyRecord[];
+  totals?: FiiDiiTotals;
   bulk_deals: Array<Record<string, unknown>>;
   block_deals: Array<Record<string, unknown>>;
   updated_at_ist: string | null;
+  error?: string | null;
 }

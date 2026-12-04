@@ -1,8 +1,8 @@
-import React, { useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useState } from "react";
 import FlowField from "./components/FlowField";
 import StockDrawer from "./components/StockDrawer";
 import { FlowSnapshot, IndexKey, IndexMeta, InstitutionalSummary, StockFlow } from "./types";
-import { formatCr, formatPct, formatPrice } from "./utils/format";
+import { formatCr, formatPct } from "./utils/format";
 
 const WS_URL = "ws://localhost:8000/ws/flow";
 const API_BASE = "http://localhost:8000";
@@ -12,35 +12,57 @@ const DEFAULT_INDICES: IndexMeta[] = [
   { key: "BANK NIFTY", label: "Bank Nifty" },
 ];
 
-type NavTab = "flows" | "explorer" | "sectors" | "institutional" | "watchlist";
-type SortMode = "abs_flow" | "inflow" | "outflow" | "change_pct" | "value";
+const TIMEFRAMES = [
+  { key: "today", label: "Today" },
+  { key: "5d", label: "5 days" },
+  { key: "1m", label: "1 month" },
+  { key: "3m", label: "3 months" },
+] as const;
+
+type TimeframeKey = (typeof TIMEFRAMES)[number]["key"];
+
+function symbolHue(sym: string): number {
+  return [...sym].reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 7) % 360;
+}
+
+function fmtPlainCr(val: number): string {
+  return `₹${Number(val || 0).toLocaleString("en-IN", {
+    minimumFractionDigits: 1,
+    maximumFractionDigits: 1,
+  })} Cr`;
+}
 
 export default function App() {
   const [payload, setPayload] = useState<FlowSnapshot | null>(null);
+  const [rangeSnapshot, setRangeSnapshot] = useState<FlowSnapshot | null>(null);
+  const [loadingRange, setLoadingRange] = useState<boolean>(false);
   const [institutional, setInstitutional] = useState<InstitutionalSummary | null>(null);
-  const [activeNav, setActiveNav] = useState<NavTab>("flows");
-  const [selectedIndex, setSelectedIndex] = useState<IndexKey>("NIFTY 50");
-  const [timeframe, setTimeframe] = useState<string>("Today");
-  const [selectedSector, setSelectedSector] = useState<string>("ALL");
-  const [searchQuery, setSearchQuery] = useState<string>("");
-  const [sortMode, setSortMode] = useState<SortMode>("abs_flow");
-  const [drawerSymbol, setDrawerSymbol] = useState<string | null>(null);
-  const [watchlist, setWatchlist] = useState<string[]>(() => {
-    try {
-      const saved = localStorage.getItem("nifty50_watchlist");
-      return saved ? JSON.parse(saved) : ["HDFCBANK", "RELIANCE", "TCS", "INFY"];
-    } catch {
-      return ["HDFCBANK", "RELIANCE", "TCS", "INFY"];
-    }
-  });
+  const [loadingInst, setLoadingInst] = useState<boolean>(false);
+  const [showLogForm, setShowLogForm] = useState<boolean>(false);
+  const [logDate, setLogDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [fiiBuyInput, setFiiBuyInput] = useState<string>("");
+  const [fiiSellInput, setFiiSellInput] = useState<string>("");
+  const [diiBuyInput, setDiiBuyInput] = useState<string>("");
+  const [diiSellInput, setDiiSellInput] = useState<string>("");
+  const [savingInst, setSavingInst] = useState<boolean>(false);
 
-  useEffect(() => {
-    try {
-      localStorage.setItem("nifty50_watchlist", JSON.stringify(watchlist));
-    } catch {
-      // ignore storage errors
-    }
-  }, [watchlist]);
+  const [selectedIndex, setSelectedIndex] = useState<IndexKey>("NIFTY 50");
+  const [timeframe, setTimeframe] = useState<TimeframeKey>("today");
+  const [focusSector, setFocusSector] = useState<string | null>(null);
+  const [selectedSymbol, setSelectedSymbol] = useState<string | null>(null);
+  const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
+  const [isPaused, setIsPaused] = useState<boolean>(true);
+  const [replayNonce, setReplayNonce] = useState<number>(0);
+
+  const fetchInstitutional = useCallback((forceRefresh = false) => {
+    setLoadingInst(true);
+    const url = `${API_BASE}/api/institutional/summary${forceRefresh ? "?refresh=true" : ""}`;
+    fetch(url)
+      .then((r) => r.json())
+      .then((data: InstitutionalSummary) => setInstitutional(data))
+      .catch(() => null)
+      .finally(() => setLoadingInst(false));
+  }, []);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -69,17 +91,39 @@ export default function App() {
       })
       .catch(() => null);
 
-    fetch(`${API_BASE}/api/institutional/summary`)
-      .then((r) => r.json())
-      .then(setInstitutional)
-      .catch(() => null);
+    fetchInstitutional(false);
 
     return () => {
       alive = false;
       if (retryTimer) clearTimeout(retryTimer);
       ws?.close();
     };
-  }, []);
+  }, [fetchInstitutional]);
+
+  // Fetch 5d / 1m / 3m flow snapshots from backend whenever timeframe != "today"
+  useEffect(() => {
+    if (timeframe === "today") {
+      setRangeSnapshot(null);
+      setLoadingRange(false);
+      return;
+    }
+    let cancelled = false;
+    setLoadingRange(true);
+    fetch(
+      `${API_BASE}/api/snapshot?index=${encodeURIComponent(selectedIndex)}&range=${encodeURIComponent(timeframe)}`
+    )
+      .then((r) => r.json())
+      .then((data: FlowSnapshot) => {
+        if (!cancelled) setRangeSnapshot(data);
+      })
+      .catch(() => null)
+      .finally(() => {
+        if (!cancelled) setLoadingRange(false);
+      });
+    return () => {
+      cancelled = true;
+    };
+  }, [selectedIndex, timeframe]);
 
   const availableIndices: IndexMeta[] = useMemo(() => {
     if (payload?.available_indices?.length) {
@@ -91,7 +135,7 @@ export default function App() {
     return DEFAULT_INDICES;
   }, [payload]);
 
-  const snapshot: FlowSnapshot | null = useMemo(() => {
+  const todaySnapshot: FlowSnapshot | null = useMemo(() => {
     if (!payload) return null;
     if (payload.indices?.[selectedIndex]) {
       return payload.indices[selectedIndex] ?? null;
@@ -99,538 +143,640 @@ export default function App() {
     return selectedIndex === "NIFTY 50" ? payload : null;
   }, [payload, selectedIndex]);
 
-  const handleSelectIndex = (idx: IndexKey) => {
-    setSelectedIndex(idx);
-    setSelectedSector("ALL");
-    setDrawerSymbol(null);
-  };
+  const snapshot: FlowSnapshot | null =
+    timeframe === "today" ? todaySnapshot : rangeSnapshot ?? todaySnapshot;
+
+  const isMarketLive = todaySnapshot?.market_status === "LIVE";
+
+  useEffect(() => {
+    setIsPaused(!isMarketLive);
+  }, [isMarketLive]);
 
   const stocks = snapshot?.stocks ?? [];
   const allSectors = snapshot?.all_sectors ?? snapshot?.top_sectors ?? [];
 
-  const filteredStocks = useMemo(() => {
-    const q = searchQuery.trim().toLowerCase();
-    const list = stocks.filter((s) => {
-      const matchesSector = selectedSector === "ALL" || s.sector === selectedSector;
-      const matchesWatch = activeNav !== "watchlist" || watchlist.includes(s.symbol);
-      const matchesQuery =
-        !q ||
-        s.symbol.toLowerCase().includes(q) ||
-        s.name.toLowerCase().includes(q) ||
-        s.sector.toLowerCase().includes(q);
-      return matchesSector && matchesWatch && matchesQuery;
-    });
-    list.sort((a, b) => {
-      switch (sortMode) {
-        case "inflow":
-          return b.est_flow_cr - a.est_flow_cr;
-        case "outflow":
-          return a.est_flow_cr - b.est_flow_cr;
-        case "change_pct":
-          return b.change_pct - a.change_pct;
-        case "value":
-          return b.traded_value_cr - a.traded_value_cr;
-        default:
-          return Math.abs(b.est_flow_cr) - Math.abs(a.est_flow_cr);
-      }
-    });
-    return list;
-  }, [stocks, selectedSector, searchQuery, sortMode, activeNav, watchlist]);
-
-  const drawerStock: StockFlow | null = useMemo(
-    () => (drawerSymbol ? stocks.find((s) => s.symbol === drawerSymbol) ?? null : null),
-    [stocks, drawerSymbol]
+  const sortedSectors = useMemo(
+    () => [...allSectors].sort((a, b) => b.net_flow_cr - a.net_flow_cr),
+    [allSectors]
   );
 
-  const toggleWatch = (symbol: string) => {
-    setWatchlist((prev) =>
-      prev.includes(symbol) ? prev.filter((s) => s !== symbol) : [...prev, symbol]
-    );
+  const topSectorLabel = sortedSectors[0]?.name || selectedIndex;
+  const activeTimeframeLabel =
+    TIMEFRAMES.find((t) => t.key === timeframe)?.label ?? "Today";
+
+  const visibleTileStocks = useMemo(() => {
+    const list = focusSector
+      ? stocks.filter((s) => s.sector === focusSector)
+      : [...stocks];
+    return list.sort((a, b) => b.est_flow_cr - a.est_flow_cr);
+  }, [stocks, focusSector]);
+
+  const topTurnoverProxy = useMemo(
+    () => [...stocks].sort((a, b) => b.traded_value_cr - a.traded_value_cr).slice(0, 4),
+    [stocks]
+  );
+
+  const selectedIndexMeta =
+    availableIndices.find((i) => i.key === selectedIndex) ?? {
+      key: selectedIndex,
+      label: selectedIndex,
+    };
+
+  const handleSelectIndex = (idx: IndexKey) => {
+    setSelectedIndex(idx);
+    setFocusSector(null);
+    setSelectedSymbol(null);
+    setDrawerOpen(false);
   };
+
+  const handleToggleSector = useCallback((sector: string) => {
+    setFocusSector((prev) => (prev === sector ? null : sector));
+    setSelectedSymbol(null);
+  }, []);
+
+  const handleToggleStock = useCallback((symbol: string) => {
+    setSelectedSymbol((prev) => (prev === symbol ? null : symbol));
+  }, []);
+
+  const handleTileClick = (symbol: string) => {
+    setSelectedSymbol(symbol);
+    setDrawerOpen(true);
+  };
+
+  const drawerStock: StockFlow | null = useMemo(
+    () =>
+      drawerOpen && selectedSymbol
+        ? stocks.find((s) => s.symbol === selectedSymbol) ?? null
+        : null,
+    [drawerOpen, selectedSymbol, stocks]
+  );
 
   const buyCount = snapshot?.breadth?.buy_pressure ?? 0;
   const sellCount = snapshot?.breadth?.sell_pressure ?? 0;
   const totalCount = snapshot?.breadth?.total ?? stocks.length;
   const netFlow = snapshot?.breadth?.net_flow_cr ?? 0;
-  const buyPct = totalCount > 0 ? ((buyCount / totalCount) * 100).toFixed(1) : "0.0";
-  const positiveSectorsCount = allSectors.filter((s) => s.net_flow_cr >= 0).length;
-  const mostActiveSector = allSectors[0];
-  const topLeaders = useMemo(
-    () => [...stocks].sort((a, b) => Math.abs(b.est_flow_cr) - Math.abs(a.est_flow_cr)).slice(0, 5),
+  const buyShare = totalCount > 0 ? Math.round((buyCount / totalCount) * 100) : 0;
+
+  const maxSecAbs = useMemo(
+    () => Math.max(...sortedSectors.map((s) => Math.abs(s.net_flow_cr)), 1),
+    [sortedSectors]
+  );
+  const maxStockAbs = useMemo(
+    () => Math.max(...stocks.map((s) => Math.abs(s.est_flow_cr)), 1),
     [stocks]
   );
 
-  const updatedTimeLabel = snapshot?.updated_at_ist
-    ? snapshot.updated_at_ist.slice(11, 19) + " IST"
-    : "Connecting…";
-  const todayLabel = new Date()
-    .toLocaleDateString("en-GB", {
-      weekday: "short",
-      day: "2-digit",
-      month: "short",
-      year: "numeric",
-    })
-    .toUpperCase();
+  const fiiDiiHistory = institutional?.history ?? [];
+  const latestDayInst = fiiDiiHistory[0] ?? null;
+  const instTotals = institutional?.totals ?? null;
+
+  const handleSaveFiiDii = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setSavingInst(true);
+    try {
+      const resp = await fetch(`${API_BASE}/api/institutional/fii-dii`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          date: logDate,
+          fii_buy: Number(fiiBuyInput) || 0,
+          fii_sell: Number(fiiSellInput) || 0,
+          dii_buy: Number(diiBuyInput) || 0,
+          dii_sell: Number(diiSellInput) || 0,
+        }),
+      });
+      if (resp.ok) {
+        const updated: InstitutionalSummary = await resp.json();
+        setInstitutional(updated);
+        setShowLogForm(false);
+        setFiiBuyInput("");
+        setFiiSellInput("");
+        setDiiBuyInput("");
+        setDiiSellInput("");
+      }
+    } finally {
+      setSavingInst(false);
+    }
+  };
+
+  const handleDeleteFiiDii = async (dateStr: string) => {
+    const resp = await fetch(
+      `${API_BASE}/api/institutional/fii-dii/${encodeURIComponent(dateStr)}`,
+      { method: "DELETE" }
+    );
+    if (resp.ok) {
+      const updated: InstitutionalSummary = await resp.json();
+      setInstitutional(updated);
+    }
+  };
+
+  const updatedLabel = useMemo(() => {
+    if (!snapshot?.updated_at_ist) return "connecting…";
+    const d = new Date(snapshot.updated_at_ist);
+    if (Number.isNaN(d.getTime())) return snapshot.updated_at_ist;
+    return (
+      d.toLocaleString("en-GB", {
+        day: "numeric",
+        month: "short",
+        year: "numeric",
+        hour: "2-digit",
+        minute: "2-digit",
+        hour12: false,
+      }) + " IST"
+    );
+  }, [snapshot?.updated_at_ist]);
 
   return (
-    <div className="layout">
-      {/* Left Navigation Rail */}
-      <aside className="rail">
-        <div className="logo">
-          <div className="logo-icon">↗</div>
-          <div>
-            current
-            <small>MARKET JOURNAL</small>
-          </div>
+    <div className="wrap">
+      <header>
+        <div className="brand">
+          <i />
+          current
         </div>
-
-        <div className="rail-label">Workspace</div>
-        <nav className="nav">
-          <button
-            type="button"
-            className={activeNav === "flows" ? "active" : ""}
-            onClick={() => setActiveNav("flows")}
-          >
-            <span className="nav-icon">◉</span>
-            <span>Market flows</span>
-          </button>
-          <button
-            type="button"
-            className={activeNav === "explorer" ? "active" : ""}
-            onClick={() => setActiveNav("explorer")}
-          >
-            <span className="nav-icon">⌁</span>
-            <span>Stock explorer</span>
-          </button>
-          <button
-            type="button"
-            className={activeNav === "sectors" ? "active" : ""}
-            onClick={() => setActiveNav("sectors")}
-          >
-            <span className="nav-icon">▦</span>
-            <span>Sector map</span>
-          </button>
-          <button
-            type="button"
-            className={activeNav === "institutional" ? "active" : ""}
-            onClick={() => setActiveNav("institutional")}
-          >
-            <span className="nav-icon">◷</span>
-            <span>Institutional</span>
-          </button>
-        </nav>
-
-        <div className="rail-label">Your market</div>
-        <nav className="nav">
-          <button
-            type="button"
-            className={activeNav === "watchlist" ? "active" : ""}
-            onClick={() => setActiveNav("watchlist")}
-          >
-            <span className="nav-icon">＋</span>
-            <span>Watchlist ({watchlist.length})</span>
-          </button>
-        </nav>
-
-        <div className="rail-note">
-          <strong>Reading the current</strong>
-          Flow shows traded value direction and intensity. Use it alongside price action and volume.
+        <div className="status">
+          <b className={isMarketLive ? "is-live" : ""}>
+            {isMarketLive ? "Market live" : "Market closed"}
+          </b>{" "}
+          – last updated {updatedLabel}
         </div>
-      </aside>
+      </header>
 
-      {/* Main Content */}
-      <main className="main">
-        <header className="topline">
-          <div className="market-tag">
-            <i className={`live ${snapshot?.market_status === "LIVE" ? "" : "closed"}`} />
-            <span>INDIA · NSE</span>
-            <span>/</span>
-            <span>
-              {snapshot?.market_status === "LIVE"
-                ? "MARKET OPEN"
-                : snapshot?.market_status || "INITIALIZING"}
-              {snapshot?.source ? ` · ${snapshot.source}` : ""}
-            </span>
-          </div>
-          <div className="top-right">
-            <span>
-              LAST UPDATED <b>{updatedTimeLabel}</b>
-            </span>
-            <b>{todayLabel}</b>
-          </div>
-        </header>
+      <h1>
+        {topSectorLabel} is drawing the most money{" "}
+        <span>{activeTimeframeLabel.toLowerCase()}</span>
+      </h1>
+      <p className="sub">
+        Every line is money moving through the index you pick – from the index, into sectors, down to single stocks.
+      </p>
 
-        <section className="hero">
-          <div>
-            <div className="kicker">THE MARKET, IN MOTION &nbsp;/&nbsp; 01</div>
-            <h1>
-              Capital always
-              <br />
-              leaves a <em>current.</em>
-            </h1>
-            <p>
-              Track the push and pull of money across major NSE India indices, sectors, and individual stocks.
-            </p>
-          </div>
-          <div className="date-control" title="Intraday live stream reflects today's session">
-            {["Today", "5 days", "1 month", "3 months"].map((tf) => (
+      <div className="bar">
+        <div className="lft">
+          <select
+            className="ghost"
+            value={selectedIndex}
+            onChange={(e) => handleSelectIndex(e.target.value)}
+            aria-label="Index"
+          >
+            {availableIndices.map((idx) => (
+              <option key={idx.key} value={idx.key}>
+                {idx.label}
+              </option>
+            ))}
+          </select>
+
+          <div className="seg" role="group" aria-label="Time range">
+            {TIMEFRAMES.map((tf) => (
               <button
-                key={tf}
+                key={tf.key}
                 type="button"
-                className={timeframe === tf ? "active" : ""}
-                onClick={() => setTimeframe(tf)}
+                aria-pressed={timeframe === tf.key}
+                onClick={() => setTimeframe(tf.key)}
               >
-                {tf}
+                {tf.label}
               </button>
             ))}
           </div>
-        </section>
+          {loadingRange && (
+            <span style={{ fontSize: 12.5, color: "var(--mute)" }}>
+              Loading {activeTimeframeLabel.toLowerCase()} flow…
+            </span>
+          )}
+        </div>
 
-        {/* Overview Strip */}
-        <section className="overview">
-          <article className="metric primary">
-            <div className="metric-label">{selectedIndex} · INDEX</div>
-            <div className="metric-main">
-              {snapshot?.index ? (
+        <div className="rgt">
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => setIsPaused((p) => !p)}
+          >
+            {isPaused ? "Resume flow" : "Pause flow"}
+          </button>
+          <button
+            type="button"
+            className="ghost"
+            onClick={() => setReplayNonce((n) => n + 1)}
+          >
+            Replay the session
+          </button>
+        </div>
+      </div>
+
+      {/* 3-Card Stats Row */}
+      <div className="stats">
+        <div className="stat">
+          <small>{selectedIndexMeta.label}</small>
+          <strong>
+            {snapshot?.index
+              ? snapshot.index.price.toLocaleString("en-IN", {
+                  minimumFractionDigits: 2,
+                  maximumFractionDigits: 2,
+                })
+              : "—"}
+          </strong>
+          <small
+            className={
+              snapshot?.index
+                ? snapshot.index.change >= 0
+                  ? "up"
+                  : "dn"
+                : ""
+            }
+          >
+            {snapshot?.index
+              ? `${snapshot.index.change >= 0 ? "+" : ""}${snapshot.index.change.toFixed(
+                  2
+                )} (${formatPct(snapshot.index.change_pct)}) ${activeTimeframeLabel.toLowerCase()}`
+              : "Waiting for index quote"}
+          </small>
+        </div>
+
+        <div className="stat">
+          <small>Net flow ({activeTimeframeLabel.toLowerCase()})</small>
+          <strong className={netFlow >= 0 ? "up" : "dn"}>
+            {formatCr(netFlow)}
+          </strong>
+          <small>
+            {buyCount} stocks buying, {sellCount} selling
+          </small>
+        </div>
+
+        <div className="stat">
+          <small>Buy-side share</small>
+          <strong>{buyShare}%</strong>
+          <div className="split">
+            <i style={{ width: `${buyShare}%` }} />
+          </div>
+        </div>
+      </div>
+
+      {!snapshot || stocks.length === 0 ? (
+        <div className="card empty-state">
+          {snapshot?.error || `Connecting to live ${selectedIndexMeta.label} stream (${WS_URL})...`}
+        </div>
+      ) : (
+        <>
+          <FlowField
+            indexLabel={selectedIndexMeta.label}
+            sectors={sortedSectors}
+            stocks={stocks}
+            focusSector={focusSector}
+            selectedSymbol={selectedSymbol}
+            isPaused={isPaused}
+            replayNonce={replayNonce}
+            onToggleSector={handleToggleSector}
+            onToggleStock={handleToggleStock}
+          />
+
+          <div className="grid">
+            {/* Institutional FII / DII Card */}
+            <section className="card">
+              <div className="card-head">
+                <div>
+                  <h2>FII &amp; DII Daily Buy / Sell Tracker</h2>
+                  <span style={{ color: "var(--mute)", fontSize: 12.5 }}>
+                    {institutional?.updated_at_ist
+                      ? `Updated ${institutional.updated_at_ist}`
+                      : "Date-wise FII/DII Cash Buy, Sell & Net Totals"}
+                  </span>
+                </div>
+                <div style={{ display: "flex", gap: 8, flexWrap: "wrap" }}>
+                  <button
+                    type="button"
+                    className="ghost"
+                    style={{ padding: "6px 12px", fontSize: 12.5 }}
+                    onClick={() => setShowLogForm((v) => !v)}
+                  >
+                    {showLogForm ? "Close form" : "+ Log / Update Day"}
+                  </button>
+                  <button
+                    type="button"
+                    className="ghost"
+                    style={{ padding: "6px 12px", fontSize: 12.5 }}
+                    onClick={() => fetchInstitutional(true)}
+                    disabled={loadingInst}
+                  >
+                    {loadingInst ? "Refreshing…" : "Refresh from NSE"}
+                  </button>
+                </div>
+              </div>
+
+              {showLogForm && (
+                <form className="inst-form" onSubmit={handleSaveFiiDii}>
+                  <div className="inst-field">
+                    <label htmlFor="instDate">Date</label>
+                    <input
+                      id="instDate"
+                      type="date"
+                      className="inst-input"
+                      value={logDate}
+                      onChange={(e) => setLogDate(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="inst-field">
+                    <label htmlFor="fiiBuy">FII Buy (₹ Cr)</label>
+                    <input
+                      id="fiiBuy"
+                      type="number"
+                      step="0.01"
+                      className="inst-input"
+                      placeholder="e.g. 14250"
+                      value={fiiBuyInput}
+                      onChange={(e) => setFiiBuyInput(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="inst-field">
+                    <label htmlFor="fiiSell">FII Sell (₹ Cr)</label>
+                    <input
+                      id="fiiSell"
+                      type="number"
+                      step="0.01"
+                      className="inst-input"
+                      placeholder="e.g. 12960"
+                      value={fiiSellInput}
+                      onChange={(e) => setFiiSellInput(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="inst-field">
+                    <label htmlFor="diiBuy">DII Buy (₹ Cr)</label>
+                    <input
+                      id="diiBuy"
+                      type="number"
+                      step="0.01"
+                      className="inst-input"
+                      placeholder="e.g. 11800"
+                      value={diiBuyInput}
+                      onChange={(e) => setDiiBuyInput(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <div className="inst-field">
+                    <label htmlFor="diiSell">DII Sell (₹ Cr)</label>
+                    <input
+                      id="diiSell"
+                      type="number"
+                      step="0.01"
+                      className="inst-input"
+                      placeholder="e.g. 9530"
+                      value={diiSellInput}
+                      onChange={(e) => setDiiSellInput(e.target.value)}
+                      required
+                    />
+                  </div>
+                  <button
+                    type="submit"
+                    className="ghost"
+                    style={{ padding: "9px 14px", borderColor: "var(--in)" }}
+                    disabled={savingInst}
+                  >
+                    {savingInst ? "Saving…" : "Save Day"}
+                  </button>
+                </form>
+              )}
+
+              {latestDayInst ? (
                 <>
-                  <span
-                    className={`metric-value mono ${
-                      snapshot.index.change >= 0 ? "pos-dark" : "neg-dark"
-                    }`}
-                  >
-                    {snapshot.index.price.toLocaleString("en-IN", {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })}
-                  </span>
-                  <span
-                    className={`metric-delta mono ${
-                      snapshot.index.change >= 0 ? "pos-dark" : "neg-dark"
-                    }`}
-                  >
-                    {snapshot.index.change >= 0 ? "+" : ""}
-                    {snapshot.index.change.toFixed(2)} ({formatPct(snapshot.index.change_pct)})
-                  </span>
+                  <div className="stats" style={{ marginBottom: 0 }}>
+                    <div className="stat" style={{ background: "var(--bg2)" }}>
+                      <small>FII / FPI · {latestDayInst.date}</small>
+                      <strong className={latestDayInst.fii_net >= 0 ? "up" : "dn"} style={{ fontSize: 23 }}>
+                        {formatCr(latestDayInst.fii_net)}
+                      </strong>
+                      <small>
+                        Buy {fmtPlainCr(latestDayInst.fii_buy)} · Sell {fmtPlainCr(latestDayInst.fii_sell)}
+                      </small>
+                    </div>
+
+                    <div className="stat" style={{ background: "var(--bg2)" }}>
+                      <small>DII · {latestDayInst.date}</small>
+                      <strong className={latestDayInst.dii_net >= 0 ? "up" : "dn"} style={{ fontSize: 23 }}>
+                        {formatCr(latestDayInst.dii_net)}
+                      </strong>
+                      <small>
+                        Buy {fmtPlainCr(latestDayInst.dii_buy)} · Sell {fmtPlainCr(latestDayInst.dii_sell)}
+                      </small>
+                    </div>
+
+                    <div className="stat" style={{ background: "var(--bg2)" }}>
+                      <small>Day Total (FII + DII) · {latestDayInst.date}</small>
+                      <strong className={latestDayInst.total_net >= 0 ? "up" : "dn"} style={{ fontSize: 23 }}>
+                        {formatCr(latestDayInst.total_net)}
+                      </strong>
+                      <small>
+                        Total Buy {fmtPlainCr(latestDayInst.total_buy)} · Total Sell {fmtPlainCr(latestDayInst.total_sell)}
+                      </small>
+                    </div>
+
+                    {instTotals && (
+                      <div className="stat" style={{ background: "var(--bg2)" }}>
+                        <small>Cumulative ({instTotals.days} {instTotals.days === 1 ? "day" : "days"})</small>
+                        <strong className={instTotals.total_net >= 0 ? "up" : "dn"} style={{ fontSize: 23 }}>
+                          {formatCr(instTotals.total_net)}
+                        </strong>
+                        <small>
+                          Buy {fmtPlainCr(instTotals.total_buy)} · Sell {fmtPlainCr(instTotals.total_sell)}
+                        </small>
+                      </div>
+                    )}
+                  </div>
+
+                  <div className="inst-table-wrap">
+                    <table className="inst-table">
+                      <thead>
+                        <tr>
+                          <th>Date</th>
+                          <th>FII Buy</th>
+                          <th>FII Sell</th>
+                          <th>FII Net</th>
+                          <th>DII Buy</th>
+                          <th>DII Sell</th>
+                          <th>DII Net</th>
+                          <th>Total Buy</th>
+                          <th>Total Sell</th>
+                          <th>Total Net</th>
+                          <th>Source</th>
+                          <th></th>
+                        </tr>
+                      </thead>
+                      <tbody>
+                        {fiiDiiHistory.map((row) => (
+                          <tr key={row.date}>
+                            <td><strong>{row.date}</strong></td>
+                            <td>{fmtPlainCr(row.fii_buy)}</td>
+                            <td>{fmtPlainCr(row.fii_sell)}</td>
+                            <td className={row.fii_net >= 0 ? "up" : "dn"}>{formatCr(row.fii_net)}</td>
+                            <td>{fmtPlainCr(row.dii_buy)}</td>
+                            <td>{fmtPlainCr(row.dii_sell)}</td>
+                            <td className={row.dii_net >= 0 ? "up" : "dn"}>{formatCr(row.dii_net)}</td>
+                            <td>{fmtPlainCr(row.total_buy)}</td>
+                            <td>{fmtPlainCr(row.total_sell)}</td>
+                            <td className={row.total_net >= 0 ? "up" : "dn"}>
+                              <strong>{formatCr(row.total_net)}</strong>
+                            </td>
+                            <td style={{ color: "var(--mute)" }}>{row.source || "NSE"}</td>
+                            <td>
+                              <button
+                                type="button"
+                                className="inst-del"
+                                title={`Delete ${row.date}`}
+                                onClick={() => handleDeleteFiiDii(row.date)}
+                              >
+                                ✕
+                              </button>
+                            </td>
+                          </tr>
+                        ))}
+                      </tbody>
+                    </table>
+                  </div>
                 </>
               ) : (
-                <span className="metric-value mono">—</span>
-              )}
-            </div>
-            <div className="metric-note">
-              {snapshot?.index
-                ? `Prev close ${snapshot.index.prev_close.toLocaleString("en-IN", {
-                    minimumFractionDigits: 2,
-                    maximumFractionDigits: 2,
-                  })}`
-                : `Waiting for ${selectedIndex} index quote`}
-            </div>
-          </article>
-
-          <article className="metric">
-            <div className="metric-label">{selectedIndex} · NET FLOW</div>
-            <div className="metric-main">
-              <span
-                className={`metric-value mono ${
-                  netFlow >= 0 ? "pos-light" : "neg-light"
-                }`}
-              >
-                {formatCr(netFlow)}
-              </span>
-              <span className={`metric-delta ${netFlow >= 0 ? "pos-light" : "neg-light"}`}>
-                {buyCount} buy · {sellCount} sell
-              </span>
-            </div>
-            <div className="metric-note">
-              {totalCount} constituents tracked · {timeframe}
-              {timeframe !== "Today" ? " (live feed shows intraday session)" : ""}
-            </div>
-          </article>
-
-          <article className="metric">
-            <div className="metric-label">BUY / SELL BALANCE</div>
-            <div className="metric-main">
-              <span className="metric-value mono">{buyPct}%</span>
-              <span className={`metric-delta ${Number(buyPct) >= 50 ? "" : "neg"}`}>
-                Buy side
-              </span>
-            </div>
-            <div className="metric-note">
-              {positiveSectorsCount} of {allSectors.length} sectors with positive net flow
-            </div>
-          </article>
-
-          <article className="metric">
-            <div className="metric-label">MOST ACTIVE SECTOR</div>
-            <div className="metric-main">
-              <span className="metric-value">
-                {mostActiveSector ? mostActiveSector.name : "—"}
-              </span>
-              <span
-                className={`metric-delta mono ${
-                  (mostActiveSector?.net_flow_cr ?? 0) >= 0 ? "" : "neg"
-                }`}
-              >
-                {mostActiveSector ? formatCr(mostActiveSector.net_flow_cr) : ""}
-              </span>
-            </div>
-            <div className="metric-note">
-              {mostActiveSector
-                ? `${mostActiveSector.stock_count} stocks · ${formatPct(mostActiveSector.avg_change_pct)} avg`
-                : "Waiting for sector snapshot"}
-            </div>
-          </article>
-        </section>
-
-        {!snapshot || stocks.length === 0 ? (
-          <section className="box empty-state">
-            {snapshot?.error || `Connecting to live ${selectedIndex} stream (${WS_URL})...`}
-          </section>
-        ) : (
-          <>
-            {activeNav === "flows" && (
-              <>
-                <FlowField
-                  selectedIndex={selectedIndex}
-                  availableIndices={availableIndices}
-                  marketStatus={snapshot.market_status}
-                  totalStocks={totalCount}
-                  buyPressure={buyCount}
-                  sellPressure={sellCount}
-                  netFlowCr={netFlow}
-                  sectors={allSectors}
-                  stocks={filteredStocks}
-                  allStocks={stocks}
-                  selectedSector={selectedSector}
-                  onSelectIndex={handleSelectIndex}
-                  onSelectSector={setSelectedSector}
-                  onSelectStock={setDrawerSymbol}
-                />
-
-                <div className="below">
-                  {/* Sector Temperature Heatmap */}
-                  <section className="box">
-                    <div className="box-head">
-                      <h2>Sector temperature</h2>
-                      <span>Daily change · tap a tile to filter</span>
-                    </div>
-                    <div className="heatmap">
-                      {allSectors.slice(0, 8).map((sec) => {
-                        const isNeg = sec.avg_change_pct < 0;
-                        const isStrongPos = sec.avg_change_pct >= 1;
-                        const isChosen = selectedSector === sec.name;
-                        return (
-                          <button
-                            key={sec.name}
-                            type="button"
-                            className={`heat ${isNeg ? "neg" : isStrongPos ? "strong-pos" : ""} ${isChosen ? "chosen" : ""}`}
-                            onClick={() =>
-                              setSelectedSector(isChosen ? "ALL" : sec.name)
-                            }
-                          >
-                            <strong>{sec.name}</strong>
-                            <span>
-                              {formatPct(sec.avg_change_pct)} · {formatCr(sec.net_flow_cr).replace(" Cr", "")}
-                            </span>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
-
-                  {/* Where the Current is Strongest */}
-                  <section className="box">
-                    <div className="box-head">
-                      <h2>Where the current is strongest</h2>
-                      <span>Ranked by net flow</span>
-                    </div>
-                    <div className="leaders">
-                      {topLeaders.map((st, idx) => {
-                        const isIn = st.est_flow_cr >= 0;
-                        return (
-                          <button
-                            key={st.symbol}
-                            type="button"
-                            className="leader"
-                            onClick={() => setDrawerSymbol(st.symbol)}
-                          >
-                            <span className="rank">0{idx + 1}</span>
-                            <div>
-                              <div className="leader-name">
-                                {st.symbol} ·{" "}
-                                <span className="mono" style={{ fontWeight: 500 }}>
-                                  {formatPrice(st.price)}
-                                </span>
-                              </div>
-                              <div className="leader-sub">
-                                {st.sector} · {formatPct(st.change_pct)} today
-                              </div>
-                            </div>
-                            <div className={`leader-val ${isIn ? "inflow" : "outflow"}`}>
-                              {formatCr(st.est_flow_cr)}
-                            </div>
-                          </button>
-                        );
-                      })}
-                    </div>
-                  </section>
-                </div>
-              </>
-            )}
-
-            {activeNav === "sectors" && (
-              <section className="box">
-                <div className="box-head">
-                  <h2>All {selectedIndex} sectors</h2>
-                  <span>Tap a sector to inspect its constituents below</span>
-                </div>
-                <div className="heatmap" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))" }}>
-                  {allSectors.map((sec) => {
-                    const isNeg = sec.avg_change_pct < 0;
-                    const isChosen = selectedSector === sec.name;
-                    return (
-                      <button
-                        key={sec.name}
-                        type="button"
-                        className={`heat ${isNeg ? "neg" : ""} ${isChosen ? "chosen" : ""}`}
-                        onClick={() => setSelectedSector(isChosen ? "ALL" : sec.name)}
-                      >
-                        <strong>
-                          {sec.name} ({sec.stock_count})
-                        </strong>
-                        <span>
-                          {formatPct(sec.avg_change_pct)} · {formatCr(sec.net_flow_cr)}
-                        </span>
-                      </button>
-                    );
-                  })}
-                </div>
-              </section>
-            )}
-
-            {activeNav === "institutional" && (
-              <section className="box">
-                <div className="box-head">
-                  <h2>Institutional Pulse (NSE EOD)</h2>
-                  <span>{institutional?.updated_at_ist || "Provisional EOD & proxy"}</span>
-                </div>
-                {institutional?.fii_dii_cash?.length ? (
-                  <div className="constituents-grid" style={{ marginTop: 0 }}>
-                    {institutional.fii_dii_cash.map((row, idx) => {
-                      const net = Number(row.netValue ?? 0);
-                      return (
-                        <div key={idx} className="const-card">
-                          <div className="const-top">
-                            <span className="const-sym">{row.category || "Category"}</span>
-                            <span className={`const-price ${net >= 0 ? "inflow" : "outflow"}`}>
-                              {formatCr(net)}
-                            </span>
-                          </div>
-                          <div className="const-mid">{row.date || "Latest NSE EOD"}</div>
-                        </div>
-                      );
-                    })}
+                <div>
+                  <div style={{ fontSize: 12.5, color: "var(--mute)", marginBottom: 12 }}>
+                    {institutional?.error
+                      ? "NSE FII/DII endpoint returned 403 from this network. Click '+ Log / Update Day' above to record daily FII & DII buy/sell totals by date, or inspect highest-turnover constituents below:"
+                      : "No FII/DII days logged yet. Click '+ Log / Update Day' or 'Refresh from NSE'. Highest-turnover constituents:"}
                   </div>
-                ) : (
-                  <p style={{ color: "var(--soft)", fontSize: 12, margin: 0 }}>
-                    NSE FII/DII EOD feed is currently unavailable from this network. Below are the top constituents by live traded turnover as an intraday institutional proxy:
-                  </p>
-                )}
-              </section>
-            )}
-
-            {/* Search & Filters */}
-            <div className="searchline">
-              <input
-                className="search"
-                value={searchQuery}
-                onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search index constituents…"
-                aria-label="Search index constituents"
-              />
-              <select
-                className="select-pill"
-                value={selectedSector}
-                onChange={(e) => setSelectedSector(e.target.value)}
-                aria-label="Filter by sector"
-              >
-                <option value="ALL">All sectors</option>
-                {allSectors.map((sec) => (
-                  <option key={sec.name} value={sec.name}>
-                    {sec.name} ({sec.stock_count})
-                  </option>
-                ))}
-              </select>
-              <select
-                className="select-pill"
-                value={sortMode}
-                onChange={(e) => setSortMode(e.target.value as SortMode)}
-                aria-label="Sort constituents"
-              >
-                <option value="abs_flow">Strongest flow</option>
-                <option value="inflow">Highest inflow</option>
-                <option value="outflow">Highest outflow</option>
-                <option value="change_pct">Top % gainers</option>
-                <option value="value">Most active (₹ Cr)</option>
-              </select>
-              <span className="search-count">
-                {filteredStocks.length} of {stocks.length} constituents in view
-              </span>
-            </div>
-
-            {/* Constituents Cards with Current Price */}
-            <section className="constituents-grid">
-              {filteredStocks.map((st) => {
-                const isIn = st.direction === "INFLOW";
-                return (
-                  <button
-                    key={st.symbol}
-                    type="button"
-                    className="const-card"
-                    onClick={() => setDrawerSymbol(st.symbol)}
-                  >
-                    <div className="const-top">
-                      <span className="const-sym">{st.symbol}</span>
-                      <span className="const-price">{formatPrice(st.price)}</span>
-                    </div>
-                    <div className="const-mid">
-                      <span>{st.sector}</span>
-                      <span className={`mono ${st.change_pct >= 0 ? "inflow" : "outflow"}`}>
-                        {formatPct(st.change_pct)}
-                      </span>
-                    </div>
-                    <div className="const-bot">
-                      <span className={isIn ? "inflow" : "outflow"}>
-                        {formatCr(st.est_flow_cr)}
-                      </span>
-                      <span style={{ color: "var(--soft)" }}>
-                        Val {formatCr(st.traded_value_cr, false)}
-                      </span>
-                    </div>
-                    <div className="bar" style={{ marginTop: 7 }}>
-                      <i
-                        style={{
-                          width: `${st.pressure_pct}%`,
-                          background: isIn ? "var(--green)" : "var(--red)",
-                        }}
-                      />
-                    </div>
-                  </button>
-                );
-              })}
+                  <div className="stats" style={{ marginBottom: 0 }}>
+                    {topTurnoverProxy.map((st) => (
+                      <button
+                        key={st.symbol}
+                        type="button"
+                        className="stat"
+                        style={{ background: "var(--bg2)", textAlign: "left" }}
+                        onClick={() => handleTileClick(st.symbol)}
+                      >
+                        <small>{st.symbol} · {st.sector}</small>
+                        <strong className={st.est_flow_cr >= 0 ? "up" : "dn"} style={{ fontSize: 22 }}>
+                          {formatCr(st.est_flow_cr)}
+                        </strong>
+                        <small>
+                          Turnover ₹{st.traded_value_cr.toLocaleString("en-IN", { maximumFractionDigits: 1 })} Cr
+                        </small>
+                      </button>
+                    ))}
+                  </div>
+                </div>
+              )}
             </section>
-          </>
-        )}
 
-        <div className="disclaimer">
-          Live quotes via {snapshot?.source || "backend stream"} · click any stock to inspect range and flow metrics
-        </div>
-      </main>
+            {/* Sectors */}
+            <section className="card">
+              <div className="card-head">
+                <h2>Sectors</h2>
+                {focusSector && (
+                  <button
+                    type="button"
+                    className="ghost"
+                    style={{ padding: "4px 10px", fontSize: 12 }}
+                    onClick={() => setFocusSector(null)}
+                  >
+                    All sectors ✕
+                  </button>
+                )}
+              </div>
+              <div className="gauges-grid">
+                {sortedSectors.map((sec) => {
+                  const isPos = sec.net_flow_cr >= 0;
+                  const widthPct = Math.min(100, (Math.abs(sec.net_flow_cr) / maxSecAbs) * 100);
+                  return (
+                    <button
+                      key={sec.name}
+                      type="button"
+                      className="gauge"
+                      aria-pressed={focusSector === sec.name}
+                      onClick={() => handleToggleSector(sec.name)}
+                    >
+                      <div className="t">
+                        <span>{sec.name}</span>
+                        <b className={isPos ? "up" : "dn"}>{formatCr(sec.net_flow_cr)}</b>
+                      </div>
+                      <div className="track">
+                        <i
+                          className={isPos ? "" : "neg"}
+                          style={{ width: `${widthPct}%` }}
+                        />
+                      </div>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+
+            {/* Strongest Currents */}
+            <section className="card">
+              <div className="card-head">
+                <h2>
+                  Strongest currents{focusSector ? ` · ${focusSector}` : ""}
+                </h2>
+                <span style={{ color: "var(--mute)", fontSize: 12.5 }}>
+                  {visibleTileStocks.length} stocks · click to inspect
+                </span>
+              </div>
+              <div className="tiles">
+                {visibleTileStocks.map((st) => {
+                  const isPos = st.est_flow_cr >= 0;
+                  const hue = symbolHue(st.symbol);
+                  const monoLetters = st.symbol.replace(/[^A-Z]/g, "").slice(0, 2);
+                  const barPct = Math.min(100, (Math.abs(st.est_flow_cr) / maxStockAbs) * 100);
+                  return (
+                    <button
+                      key={st.symbol}
+                      type="button"
+                      className={`tile ${selectedSymbol === st.symbol ? "sel" : ""}`}
+                      aria-label={st.symbol}
+                      onClick={() => handleTileClick(st.symbol)}
+                    >
+                      <span className="lg">
+                        <span
+                          className="logo"
+                          style={{
+                            background: `linear-gradient(135deg, hsl(${hue} 62% 46%), hsl(${(hue + 40) % 360} 66% 30%))`,
+                          }}
+                        >
+                          {monoLetters}
+                        </span>
+                        <span className="px">
+                          ₹{st.price.toLocaleString("en-IN")}
+                        </span>
+                      </span>
+                      <span>
+                        <span className="n">{st.symbol}</span>
+                        <small>{st.sector}</small>
+                        <b className={isPos ? "up" : "dn"}>
+                          {formatCr(st.est_flow_cr)}
+                        </b>
+                        <small className={st.change_pct >= 0 ? "up" : "dn"}>
+                          {formatPct(st.change_pct)} {activeTimeframeLabel.toLowerCase()}
+                        </small>
+                      </span>
+                      <span className="fl">
+                        <i
+                          style={{
+                            width: `${barPct}%`,
+                            background: isPos ? "var(--in)" : "var(--out)",
+                          }}
+                        />
+                      </span>
+                    </button>
+                  );
+                })}
+              </div>
+            </section>
+          </div>
+        </>
+      )}
+
+      <footer>
+        Live quotes via {snapshot?.source || "backend stream"} · {stocks.length} constituents in{" "}
+        {selectedIndexMeta.label} ({activeTimeframeLabel.toLowerCase()}).
+      </footer>
 
       <StockDrawer
         stock={drawerStock}
-        isWatched={drawerStock ? watchlist.includes(drawerStock.symbol) : false}
-        onToggleWatch={toggleWatch}
-        onClose={() => setDrawerSymbol(null)}
+        onClose={() => setDrawerOpen(false)}
       />
     </div>
   );
