@@ -4,8 +4,10 @@ import StockDrawer from "./components/StockDrawer";
 import { FlowSnapshot, IndexKey, IndexMeta, InstitutionalSummary, StockFlow } from "./types";
 import { formatCr, formatPct } from "./utils/format";
 
-const WS_URL = "ws://localhost:8000/ws/flow";
-const API_BASE = "http://localhost:8000";
+const API_BASE = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/+$/, "");
+const WS_URL =
+  import.meta.env.VITE_WS_URL ||
+  `${API_BASE.replace(/^http/, "ws")}/ws/flow`;
 
 const DEFAULT_INDICES: IndexMeta[] = [
   { key: "NIFTY 50", label: "Nifty 50" },
