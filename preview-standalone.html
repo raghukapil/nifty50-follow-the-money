@@ -1,0 +1,1010 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Nifty 50 · Follow the Money &amp; FII/DII Pulse</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet" />
+  <script src="https://cdn.tailwindcss.com/3.4.17"></script>
+  <script src="https://cdn.jsdelivr.net/npm/d3@7.9.0/dist/d3.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.1/dist/chart.umd.min.js"></script>
+  <style>
+    body {
+      font-family: 'Inter', -apple-system, BlinkMacSystemFont, sans-serif;
+      background-color: #F8FAFC;
+      color: #0F172A;
+    }
+    .mono {
+      font-family: 'JetBrains Mono', monospace;
+    }
+    .flow-grid-bg {
+      background-color: #FFFFFF;
+      background-image:
+        linear-gradient(to right, #F1F5F9 1px, transparent 1px),
+        linear-gradient(to bottom, #F1F5F9 1px, transparent 1px);
+      background-size: 24px 24px;
+    }
+    .edge-path {
+      transition: opacity 180ms ease, stroke-width 180ms ease;
+    }
+    .node-card {
+      transition: transform 150ms ease, box-shadow 150ms ease, opacity 180ms ease, border-color 150ms ease;
+    }
+    .node-card:hover {
+      transform: translateY(-1px);
+      box-shadow: 0 6px 18px -6px rgba(15, 23, 42, 0.12);
+    }
+  </style>
+</head>
+<body class="min-h-screen antialiased">
+
+  <!-- Top Navigation & Status Bar -->
+  <header class="bg-white border-b border-slate-200 sticky top-0 z-30">
+    <div class="max-w-7xl mx-auto px-4 sm:px-6 py-3 flex flex-wrap items-center justify-between gap-3">
+      <div class="flex items-center gap-3">
+        <div class="w-8 h-8 rounded-lg bg-slate-900 text-white flex items-center justify-center font-bold text-sm tracking-tight">N50</div>
+        <div>
+          <h1 class="text-base sm:text-lg font-bold tracking-tight text-slate-900 leading-tight">Nifty 50 · Follow the Money</h1>
+          <p class="text-xs text-slate-500">Market → Sectors → Stock Order Flow &amp; Institutional Pulse</p>
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center gap-2 sm:gap-3 text-xs">
+        <span id="statusBadge" class="inline-flex items-center gap-1.5 px-2.5 py-1 rounded-full bg-amber-50 text-amber-800 border border-amber-200 font-medium">
+          <span class="w-2 h-2 rounded-full bg-amber-500"></span>
+          Snapshot · 03 Dec 2026 Close
+        </span>
+        <div class="hidden md:flex items-center gap-2 px-3 py-1 rounded-full bg-slate-50 border border-slate-200 mono text-slate-700">
+          <span>Breadth:</span>
+          <span id="hdrUp" class="text-emerald-700 font-semibold">0 up</span>
+          <span>·</span>
+          <span id="hdrDown" class="text-rose-700 font-semibold">0 down</span>
+          <span>·</span>
+          <span id="hdrNetFlow" class="font-semibold text-slate-900">Net ₹0 Cr</span>
+        </div>
+        <button id="openImportBtn" type="button" class="px-3 py-1.5 rounded-lg border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 font-medium transition">
+          Import JSON
+        </button>
+      </div>
+    </div>
+  </header>
+
+  <main class="max-w-7xl mx-auto px-4 sm:px-6 py-5 space-y-5">
+
+    <!-- Pinned Top FII / DII & Institutional Activity Strip -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+      <div class="px-4 sm:px-5 py-3 border-b border-slate-100 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex items-center gap-2.5">
+          <span class="text-xs font-semibold uppercase tracking-wider text-indigo-700">Institutional Pulse</span>
+          <span class="text-xs text-slate-400">|</span>
+          <span id="instSubtitle" class="text-xs text-slate-600">NSE/BSE Provisional Cash &amp; F&amp;O · 02 Dec 2026</span>
+        </div>
+        <div class="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs font-medium">
+          <button id="tabFiiDii" type="button" class="px-3 py-1 rounded-md bg-white text-slate-900 shadow-sm transition">FII / DII (EOD)</button>
+          <button id="tabActiveProxy" type="button" class="px-3 py-1 rounded-md text-slate-600 hover:text-slate-900 transition">Live Active Proxy</button>
+        </div>
+      </div>
+
+      <!-- Tab 1: FII / DII Official EOD -->
+      <div id="panelFiiDii" class="p-4 sm:p-5 grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-3 sm:gap-4">
+        <div class="p-3 rounded-lg bg-emerald-50/70 border border-emerald-200/80">
+          <div class="text-xs text-slate-600 font-medium">FII Cash Net</div>
+          <div class="text-lg font-bold text-emerald-700 mono mt-0.5">+₹1,288.40 Cr</div>
+          <div class="text-xs text-emerald-800/80 mt-0.5">Net Buying</div>
+        </div>
+        <div class="p-3 rounded-lg bg-emerald-50/70 border border-emerald-200/80">
+          <div class="text-xs text-slate-600 font-medium">DII Cash Net</div>
+          <div class="text-lg font-bold text-emerald-700 mono mt-0.5">+₹2,268.03 Cr</div>
+          <div class="text-xs text-emerald-800/80 mt-0.5">Net Buying</div>
+        </div>
+        <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+          <div class="text-xs text-slate-600 font-medium">Combined Cash</div>
+          <div class="text-lg font-bold text-emerald-700 mono mt-0.5">+₹3,556.43 Cr</div>
+          <div class="text-xs text-slate-500 mt-0.5">FII + DII Support</div>
+        </div>
+        <div class="p-3 rounded-lg bg-rose-50/70 border border-rose-200/80">
+          <div class="text-xs text-slate-600 font-medium">FII Index Futures</div>
+          <div class="text-lg font-bold text-rose-700 mono mt-0.5">-₹894.25 Cr</div>
+          <div class="text-xs text-rose-800/80 mt-0.5">Hedge / Short Bias</div>
+        </div>
+        <div class="p-3 rounded-lg bg-rose-50/70 border border-rose-200/80 col-span-2 sm:col-span-1">
+          <div class="text-xs text-slate-600 font-medium">FII Stock Futures</div>
+          <div class="text-lg font-bold text-rose-700 mono mt-0.5">-₹245.59 Cr</div>
+          <div class="text-xs text-rose-800/80 mt-0.5">Light Unwinding</div>
+        </div>
+      </div>
+
+      <!-- Tab 2: Live Intraday Institutional Proxy (Most Active by Traded Value) -->
+      <div id="panelActiveProxy" class="hidden p-4 sm:p-5">
+        <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+          <p class="text-xs text-slate-600">Top Nifty constituents by traded turnover (₹ Cr) from INDmoney MCP snapshot — click any pill to inspect order-book depth.</p>
+          <span class="text-xs mono text-slate-500">NSE does not publish intraday stock-wise FII/DII splits</span>
+        </div>
+        <div id="activeProxyList" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-5 gap-3"></div>
+      </div>
+    </section>
+
+    <!-- Main Follow the Money Block -->
+    <section class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden">
+      <div class="px-4 sm:px-6 pt-5 pb-4 border-b border-slate-100 flex flex-wrap items-end justify-between gap-3">
+        <div>
+          <div class="text-xs font-semibold tracking-wider uppercase text-indigo-700">MARKET → SECTORS → STOCK FLOW</div>
+          <h2 class="text-2xl font-bold text-slate-900 tracking-tight mt-0.5">Follow the money.</h2>
+          <p class="text-xs sm:text-sm text-slate-500 mt-0.5">Click a sector to filter its constituents. Hover a node to trace paths. Click any stock to inspect depth &amp; range.</p>
+        </div>
+        <div class="flex items-center gap-2">
+          <button id="resetSectorBtn" type="button" class="hidden px-3 py-1.5 rounded-lg text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-200 hover:bg-indigo-100 transition">
+            Reset Sector Filter
+          </button>
+          <button id="pauseMotionBtn" type="button" class="px-3.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 bg-white hover:bg-slate-50 text-slate-700 transition">
+            Pause motion
+          </button>
+        </div>
+      </div>
+
+      <!-- Responsive 3-Column Interactive Flow Canvas -->
+      <div class="flow-grid-bg relative p-4 sm:p-6 overflow-x-auto">
+        <div id="flowContainer" class="relative min-w-[680px] h-[440px] select-none">
+          <!-- SVG Layer for Bezier curves & animated particles -->
+          <svg id="flowSvg" class="absolute inset-0 w-full h-full pointer-events-none" aria-label="Animated market to sector to stock money flow curves"></svg>
+
+          <!-- Left Column: NIFTY 50 Hub -->
+          <div class="absolute left-2 sm:left-6 top-1/2 -translate-y-1/2 w-[170px] flex flex-col items-center z-10">
+            <button id="hubNode" type="button" class="w-36 h-36 rounded-full bg-white border-2 border-indigo-300 shadow-md hover:border-indigo-500 hover:shadow-lg transition flex flex-col items-center justify-center text-center cursor-pointer">
+              <span class="text-lg font-bold tracking-tight text-slate-900">NIFTY 50</span>
+              <span class="text-[11px] font-semibold tracking-wider text-slate-500 mt-0.5">MARKET PULSE</span>
+              <span id="hubStockCount" class="text-xs mono text-slate-600 mt-1.5">28 TRACKED</span>
+              <span id="hubNetFlow" class="text-xs mono font-semibold mt-0.5 text-emerald-700">₹0 Cr</span>
+            </button>
+            <div class="mt-4 space-y-1 text-center mono text-xs font-semibold">
+              <div id="hubBuyCount" class="text-emerald-700">▲ 0 BUY PRESSURE</div>
+              <div id="hubSellCount" class="text-rose-700">▼ 0 SELL PRESSURE</div>
+            </div>
+          </div>
+
+          <!-- Middle Column: Top 6 Sectors -->
+          <div id="sectorColumn" class="absolute left-[34%] top-4 bottom-4 w-[240px] flex flex-col justify-between z-10"></div>
+
+          <!-- Right Column: Top 6 Stocks -->
+          <div id="stockColumn" class="absolute right-2 sm:right-6 top-4 bottom-4 w-[210px] flex flex-col justify-between z-10"></div>
+        </div>
+      </div>
+
+      <!-- Canvas Footer & Filter Controls -->
+      <div class="px-4 sm:px-6 py-4 bg-slate-50/70 border-t border-slate-200 flex flex-wrap items-center justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-2.5 flex-1">
+          <input id="searchInput" type="text" placeholder="Search Nifty stocks (e.g. HDFCBANK, TCS)..." class="w-full sm:w-64 px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/30 focus:border-indigo-500" />
+          <select id="sectorSelect" class="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+            <option value="ALL">All sectors</option>
+          </select>
+          <select id="sortSelect" class="px-3 py-1.5 text-sm bg-white border border-slate-300 rounded-lg text-slate-700 focus:outline-none focus:ring-2 focus:ring-indigo-500/30">
+            <option value="abs_flow">Strongest money flow</option>
+            <option value="inflow">Highest inflow (₹ Cr)</option>
+            <option value="outflow">Highest outflow (₹ Cr)</option>
+            <option value="change_pct">Top % gainers</option>
+            <option value="value">Most active (₹ Cr)</option>
+          </select>
+        </div>
+        <div class="text-xs text-slate-500 mono" id="visibleCountLabel">Showing 28 stocks</div>
+      </div>
+    </section>
+
+    <!-- Bottom Interactive Stock Cards Grid -->
+    <section>
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="text-sm font-semibold text-slate-800">Constituent Order-Flow Cards</h3>
+        <span class="text-xs text-slate-500">Click any card to open depth &amp; intraday range chart</span>
+      </div>
+      <div id="stockGrid" class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-3"></div>
+    </section>
+
+  </main>
+
+  <!-- Stock Detail Slide-Over Drawer -->
+  <div id="drawerBackdrop" class="hidden fixed inset-0 bg-slate-900/40 backdrop-blur-[1px] z-40"></div>
+  <aside id="stockDrawer" class="hidden fixed top-0 right-0 h-full w-full max-w-md bg-white shadow-2xl border-l border-slate-200 z-50 flex flex-col">
+    <div class="px-5 py-4 border-b border-slate-200 flex items-start justify-between gap-3">
+      <div>
+        <div class="flex items-center gap-2">
+          <h3 id="drawerSymbol" class="text-xl font-bold text-slate-900">SYMBOL</h3>
+          <span id="drawerSector" class="px-2 py-0.5 text-xs font-medium rounded-full bg-slate-100 text-slate-700">SECTOR</span>
+        </div>
+        <p id="drawerName" class="text-xs text-slate-500 mt-0.5">Company Name</p>
+      </div>
+      <button id="closeDrawerBtn" type="button" class="p-1.5 rounded-lg text-slate-500 hover:text-slate-900 hover:bg-slate-100 text-sm font-semibold">✕</button>
+    </div>
+
+    <div class="p-5 overflow-y-auto flex-1 space-y-5">
+      <!-- Price & Flow KPIs -->
+      <div class="grid grid-cols-2 gap-3">
+        <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+          <div class="text-xs text-slate-500">Last Traded Price</div>
+          <div id="drawerLtp" class="text-xl font-bold mono text-slate-900 mt-0.5">₹0.00</div>
+          <div id="drawerChange" class="text-xs mono font-semibold mt-0.5">0.00%</div>
+        </div>
+        <div class="p-3 rounded-lg bg-slate-50 border border-slate-200">
+          <div class="text-xs text-slate-500">Est. Money Flow</div>
+          <div id="drawerFlow" class="text-xl font-bold mono text-slate-900 mt-0.5">₹0 Cr</div>
+          <div id="drawerTurnover" class="text-xs mono text-slate-600 mt-0.5">Turnover ₹0 Cr</div>
+        </div>
+      </div>
+
+      <!-- Day Range Progress -->
+      <div>
+        <div class="flex justify-between text-xs text-slate-600 mb-1.5">
+          <span>Day Low: <strong id="drawerLow" class="mono">₹0</strong></span>
+          <span>Day High: <strong id="drawerHigh" class="mono">₹0</strong></span>
+        </div>
+        <div class="w-full h-2.5 bg-slate-200 rounded-full relative overflow-hidden">
+          <div id="drawerRangeFill" class="h-full bg-emerald-500 rounded-full" style="width:50%"></div>
+        </div>
+        <div class="flex justify-between text-[11px] text-slate-500 mt-1.5">
+          <span>52W Low: <span id="drawer52Low" class="mono">₹0</span></span>
+          <span>52W High: <span id="drawer52High" class="mono">₹0</span></span>
+        </div>
+      </div>
+
+      <!-- Order-Book Bid/Ask Depth Split -->
+      <div class="p-3.5 rounded-lg border border-slate-200 bg-white">
+        <div class="flex items-center justify-between mb-2">
+          <span class="text-xs font-semibold text-slate-800">Order-Book Buy / Sell Split (INDmoney MCP)</span>
+          <span id="drawerDepthBadge" class="text-[11px] mono text-slate-500">Close Snapshot</span>
+        </div>
+        <div class="w-full h-3 rounded-full overflow-hidden flex bg-slate-100">
+          <div id="drawerBidBar" class="bg-emerald-500 h-full transition-all" style="width:50%"></div>
+          <div id="drawerAskBar" class="bg-rose-500 h-full transition-all" style="width:50%"></div>
+        </div>
+        <div class="flex justify-between text-xs mono font-semibold mt-1.5">
+          <span id="drawerBidPct" class="text-emerald-700">Bid 50%</span>
+          <span id="drawerAskPct" class="text-rose-700">Ask 50%</span>
+        </div>
+      </div>
+
+      <!-- Chart.js Session Price Reference -->
+      <div>
+        <div class="text-xs font-semibold text-slate-800 mb-2">Session Key Levels (Prev Close · Low · LTP · High)</div>
+        <div class="relative h-52 w-full bg-slate-50 rounded-lg border border-slate-200 p-2">
+          <canvas id="drawerChart"></canvas>
+        </div>
+      </div>
+    </div>
+  </aside>
+
+  <!-- JSON Snapshot Import Modal -->
+  <div id="importModalBackdrop" class="hidden fixed inset-0 bg-slate-900/40 backdrop-blur-[1px] z-50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-xl border border-slate-200 shadow-2xl w-full max-w-lg overflow-hidden">
+      <div class="px-5 py-3.5 border-b border-slate-200 flex items-center justify-between">
+        <h3 class="text-base font-bold text-slate-900">Import Live Backend Snapshot (JSON)</h3>
+        <button id="closeImportBtn" type="button" class="text-slate-500 hover:text-slate-900 text-sm font-semibold">✕</button>
+      </div>
+      <div class="p-5 space-y-3">
+        <p class="text-xs text-slate-600 leading-relaxed">
+          Paste the JSON array returned by your local FastAPI endpoint (<code>GET /api/snapshot</code>) to update the flow graph immediately. Each object needs <code>symbol</code>, <code>sector</code>, <code>price</code>, <code>change_pct</code>, <code>day_low</code>, <code>day_high</code>, and <code>volume</code>.
+        </p>
+        <textarea id="importJsonInput" rows="7" class="w-full p-3 text-xs mono border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-indigo-500/30" placeholder='[{"symbol":"HDFCBANK","name":"HDFC Bank Ltd","sector":"BANK","price":865.5,"change_pct":0.85,"prev_close":858.15,"day_low":856.0,"day_high":872.0,"volume":26000000,"bid_pct":62}]'></textarea>
+        <div id="importError" class="hidden text-xs text-rose-700 font-medium"></div>
+        <div class="flex items-center justify-between pt-2">
+          <button id="restoreDefaultBtn" type="button" class="text-xs font-medium text-slate-600 hover:text-slate-900 underline">Restore 03 Dec Snapshot</button>
+          <div class="flex items-center gap-2">
+            <button id="cancelImportBtn" type="button" class="px-3.5 py-1.5 rounded-lg text-xs font-medium border border-slate-300 text-slate-700 hover:bg-slate-50">Cancel</button>
+            <button id="applyImportBtn" type="button" class="px-4 py-1.5 rounded-lg text-xs font-semibold bg-slate-900 text-white hover:bg-slate-800">Load Snapshot</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    // Grounded 03 Dec 2026 Close Snapshot from INDmoney MCP (28 real NSE Nifty 50 heavyweights)
+    const INITIAL_STOCKS = [
+      { symbol: "HDFCBANK", name: "HDFC Bank Ltd", sector: "BANK", price: 862.00, change_pct: 0.45, prev_close: 858.15, day_low: 855.90, day_high: 871.75, volume: 25079973, w52_low: 669.20, w52_high: 1017.50, bid_pct: 58.0 },
+      { symbol: "ICICIBANK", name: "ICICI Bank Ltd", sector: "BANK", price: 1643.00, change_pct: -0.42, prev_close: 1650.00, day_low: 1634.90, day_high: 1668.80, volume: 14556729, w52_low: 1187.60, w52_high: 1685.10, bid_pct: 42.0 },
+      { symbol: "SBIN", name: "State Bank of India", sector: "BANK", price: 1116.00, change_pct: -1.54, prev_close: 1133.50, day_low: 1113.00, day_high: 1137.20, volume: 9190334, w52_low: 933.90, w52_high: 1234.70, bid_pct: 31.0 },
+      { symbol: "AXISBANK", name: "Axis Bank Ltd", sector: "BANK", price: 1407.50, change_pct: -0.09, prev_close: 1408.80, day_low: 1403.90, day_high: 1419.30, volume: 5497801, w52_low: 1150.30, w52_high: 1458.90, bid_pct: 46.0 },
+      { symbol: "KOTAKBANK", name: "Kotak Mahindra Bank Ltd", sector: "BANK", price: 517.35, change_pct: -0.39, prev_close: 519.35, day_low: 513.00, day_high: 521.00, volume: 10082024, w52_low: 345.50, w52_high: 525.20, bid_pct: 86.57 },
+      { symbol: "BAJFINANCE", name: "Bajaj Finance Ltd", sector: "BANK", price: 1091.10, change_pct: 0.58, prev_close: 1084.80, day_low: 1077.20, day_high: 1098.00, volume: 9995768, w52_low: 787.90, w52_high: 1176.40, bid_pct: 61.0 },
+
+      { symbol: "RELIANCE", name: "Reliance Industries Ltd", sector: "ENERGY", price: 1335.70, change_pct: -0.99, prev_close: 1349.10, day_low: 1330.50, day_high: 1360.40, volume: 25838580, w52_low: 1152.20, w52_high: 1611.80, bid_pct: 34.0 },
+      { symbol: "NTPC", name: "NTPC Ltd", sector: "ENERGY", price: 326.30, change_pct: 0.40, prev_close: 325.00, day_low: 323.10, day_high: 327.90, volume: 10530534, w52_low: 292.05, w52_high: 414.40, bid_pct: 81.00 },
+      { symbol: "ONGC", name: "Oil & Natural Gas Corpn Ltd", sector: "ENERGY", price: 223.44, change_pct: 1.10, prev_close: 221.00, day_low: 220.62, day_high: 223.44, volume: 7890539, w52_low: 218.53, w52_high: 307.50, bid_pct: 20.84 },
+      { symbol: "POWERGRID", name: "Power Grid Corp of India", sector: "ENERGY", price: 265.00, change_pct: -0.38, prev_close: 266.00, day_low: 264.60, day_high: 271.85, volume: 12035357, w52_low: 242.30, w52_high: 324.95, bid_pct: 80.69 },
+
+      { symbol: "TCS", name: "Tata Consultancy Services", sector: "IT", price: 2500.00, change_pct: -0.88, prev_close: 2522.30, day_low: 2486.00, day_high: 2553.70, volume: 2581082, w52_low: 1976.80, w52_high: 3350.00, bid_pct: 47.43 },
+      { symbol: "INFY", name: "Infosys Ltd", sector: "IT", price: 1151.80, change_pct: -0.36, prev_close: 1156.00, day_low: 1146.80, day_high: 1173.00, volume: 7194576, w52_low: 980.40, w52_high: 1728.00, bid_pct: 38.0 },
+      { symbol: "HCLTECH", name: "HCL Technologies Ltd", sector: "IT", price: 1378.50, change_pct: -1.18, prev_close: 1395.00, day_low: 1369.20, day_high: 1413.30, volume: 2079054, w52_low: 1030.00, w52_high: 1780.10, bid_pct: 69.28 },
+      { symbol: "WIPRO", name: "Wipro Ltd", sector: "IT", price: 190.55, change_pct: -1.28, prev_close: 193.02, day_low: 189.90, day_high: 194.97, volume: 7051240, w52_low: 156.79, w52_high: 273.10, bid_pct: 69.80 },
+
+      { symbol: "SUNPHARMA", name: "Sun Pharmaceutical Inds", sector: "PHARMA", price: 1900.50, change_pct: 0.26, prev_close: 1895.50, day_low: 1885.60, day_high: 1905.40, volume: 1529150, w52_low: 1583.70, w52_high: 2046.90, bid_pct: 61.10 },
+      { symbol: "CIPLA", name: "Cipla Ltd", sector: "PHARMA", price: 1464.00, change_pct: 2.15, prev_close: 1433.20, day_low: 1429.50, day_high: 1471.00, volume: 4544629, w52_low: 1165.70, w52_high: 1539.70, bid_pct: 58.63 },
+      { symbol: "DRREDDY", name: "Dr Reddys Laboratories", sector: "PHARMA", price: 1405.00, change_pct: 2.87, prev_close: 1365.80, day_low: 1369.00, day_high: 1405.00, volume: 2538489, w52_low: 1101.00, w52_high: 1414.90, bid_pct: 45.76 },
+      { symbol: "DIVISLAB", name: "Divis Laboratories Ltd", sector: "PHARMA", price: 12681.00, change_pct: 1.86, prev_close: 12450.00, day_low: 12382.00, day_high: 12681.00, volume: 819034, w52_low: 5647.50, w52_high: 12681.00, bid_pct: 72.0 },
+
+      { symbol: "MARUTI", name: "Maruti Suzuki India Ltd", sector: "AUTO", price: 13590.00, change_pct: -0.37, prev_close: 13640.00, day_low: 13455.00, day_high: 13706.00, volume: 355045, w52_low: 10985.00, w52_high: 17370.00, bid_pct: 48.25 },
+      { symbol: "M&M", name: "Mahindra & Mahindra Ltd", sector: "AUTO", price: 3391.00, change_pct: -1.09, prev_close: 3428.20, day_low: 3368.00, day_high: 3459.00, volume: 1598312, w52_low: 2744.30, w52_high: 3839.90, bid_pct: 26.28 },
+      { symbol: "TMCV", name: "Tata Motors Ltd", sector: "AUTO", price: 412.95, change_pct: -1.74, prev_close: 420.25, day_low: 410.55, day_high: 426.95, volume: 6872266, w52_low: 346.50, w52_high: 509.00, bid_pct: 19.13 },
+
+      { symbol: "ITC", name: "ITC Ltd", sector: "CONSUMER", price: 299.00, change_pct: -1.48, prev_close: 303.50, day_low: 298.15, day_high: 304.75, volume: 18358231, w52_low: 252.80, w52_high: 409.50, bid_pct: 64.52 },
+      { symbol: "HINDUNILVR", name: "Hindustan Unilever Ltd", sector: "CONSUMER", price: 2167.40, change_pct: 0.80, prev_close: 2150.30, day_low: 2121.50, day_high: 2167.40, volume: 1849037, w52_low: 1758.20, w52_high: 2488.00, bid_pct: 23.07 },
+      { symbol: "TITAN", name: "Titan Company Ltd", sector: "CONSUMER", price: 4612.40, change_pct: 0.25, prev_close: 4600.70, day_low: 4538.00, day_high: 4650.80, volume: 1333961, w52_low: 3751.00, w52_high: 5186.70, bid_pct: 63.21 },
+
+      { symbol: "LT", name: "Larsen & Toubro Ltd", sector: "INFRA", price: 4130.00, change_pct: 0.49, prev_close: 4110.00, day_low: 4111.10, day_high: 4145.60, volume: 1605473, w52_low: 3288.10, w52_high: 4440.00, bid_pct: 10.15 },
+      { symbol: "ADANIPORTS", name: "Adani Ports & SEZ Ltd", sector: "INFRA", price: 1921.90, change_pct: 0.94, prev_close: 1904.00, day_low: 1902.10, day_high: 1921.90, volume: 1834585, w52_low: 1292.00, w52_high: 1979.00, bid_pct: 29.41 },
+      { symbol: "BHARTIARTL", name: "Bharti Airtel Ltd", sector: "INFRA", price: 2053.90, change_pct: 0.19, prev_close: 2050.00, day_low: 2013.80, day_high: 2059.40, volume: 8375891, w52_low: 1726.30, w52_high: 2172.90, bid_pct: 66.0 },
+      { symbol: "BEL", name: "Bharat Electronics Ltd", sector: "INFRA", price: 424.20, change_pct: 1.60, prev_close: 417.50, day_low: 421.10, day_high: 428.80, volume: 18408919, w52_low: 354.55, w52_high: 473.45, bid_pct: 64.0 },
+
+      { symbol: "TATASTEEL", name: "Tata Steel Ltd", sector: "METALS", price: 161.00, change_pct: -0.25, prev_close: 161.40, day_low: 160.12, day_high: 163.10, volume: 27027698, w52_low: 156.70, w52_high: 224.40, bid_pct: 54.43 },
+      { symbol: "JSWSTEEL", name: "JSW Steel Ltd", sector: "METALS", price: 1318.30, change_pct: -0.32, prev_close: 1322.50, day_low: 1302.00, day_high: 1331.10, volume: 1353113, w52_low: 1073.20, w52_high: 1370.00, bid_pct: 92.51 }
+    ];
+
+    const state = {
+      stocks: [],
+      selectedSector: "ALL",
+      hoveredEntity: null, // { type: 'sector' | 'stock', id: string }
+      searchQuery: "",
+      sortMode: "abs_flow",
+      isPaused: false,
+      instTab: "fii_dii",
+      selectedStockSymbol: null,
+      particles: [],
+      rafId: null,
+      drawerChart: null
+    };
+
+    function computeFlowMetrics(rawStocks) {
+      return rawStocks.map((s) => {
+        const price = Number(s.price) || 0;
+        const low = Number(s.day_low ?? price);
+        const high = Number(s.day_high ?? price);
+        const vol = Number(s.volume) || 0;
+        const tradedValueCr = (price * vol) / 1e7;
+        const span = Math.max(high - low, 0.01);
+        const mfm = ((price - low) - (high - price)) / span;
+        const estFlowCr = tradedValueCr * mfm;
+        const pressurePct = Math.min(100, Math.max(8, Math.round(Math.abs(mfm) * 100)));
+        return {
+          ...s,
+          price,
+          day_low: low,
+          day_high: high,
+          prev_close: Number(s.prev_close ?? price),
+          w52_low: Number(s.w52_low ?? low),
+          w52_high: Number(s.w52_high ?? high),
+          bid_pct: Number(s.bid_pct ?? (estFlowCr >= 0 ? 58 : 42)),
+          traded_value_cr: tradedValueCr,
+          mfm,
+          est_flow_cr: estFlowCr,
+          pressure_pct: pressurePct,
+          direction: estFlowCr >= 0 ? "INFLOW" : "OUTFLOW"
+        };
+      });
+    }
+
+    function aggregateSectors(stocks) {
+      const map = new Map();
+      stocks.forEach((s) => {
+        if (!map.has(s.sector)) {
+          map.set(s.sector, { name: s.sector, stocks: [], netFlowCr: 0, avgChangePct: 0, totalTurnoverCr: 0 });
+        }
+        const sec = map.get(s.sector);
+        sec.stocks.push(s);
+        sec.netFlowCr += s.est_flow_cr;
+        sec.totalTurnoverCr += s.traded_value_cr;
+      });
+      const sectors = Array.from(map.values()).map((sec) => {
+        const sumPct = sec.stocks.reduce((acc, item) => acc + item.change_pct, 0);
+        sec.avgChangePct = sec.stocks.length ? sumPct / sec.stocks.length : 0;
+        sec.direction = sec.netFlowCr >= 0 ? "INFLOW" : "OUTFLOW";
+        return sec;
+      });
+      return sectors.sort((a, b) => Math.abs(b.netFlowCr) - Math.abs(a.netFlowCr));
+    }
+
+    function formatCr(val, showSign = true) {
+      const abs = Math.abs(val);
+      const formatted = abs >= 1000
+        ? abs.toLocaleString("en-IN", { maximumFractionDigits: 0 })
+        : abs.toLocaleString("en-IN", { maximumFractionDigits: 1 });
+      const sign = val > 0 ? (showSign ? "+" : "") : val < 0 ? "-" : "";
+      return `${sign}₹${formatted} Cr`;
+    }
+
+    function formatPct(val) {
+      const sign = val > 0 ? "+" : "";
+      return `${sign}${val.toFixed(2)}%`;
+    }
+
+    function getFilteredAndSortedStocks() {
+      const q = state.searchQuery.trim().toLowerCase();
+      let list = state.stocks.filter((s) => {
+        const matchesSector = state.selectedSector === "ALL" || s.sector === state.selectedSector;
+        const matchesQuery = !q || s.symbol.toLowerCase().includes(q) || s.name.toLowerCase().includes(q) || s.sector.toLowerCase().includes(q);
+        return matchesSector && matchesQuery;
+      });
+      list.sort((a, b) => {
+        switch (state.sortMode) {
+          case "inflow": return b.est_flow_cr - a.est_flow_cr;
+          case "outflow": return a.est_flow_cr - b.est_flow_cr;
+          case "change_pct": return b.change_pct - a.change_pct;
+          case "value": return b.traded_value_cr - a.traded_value_cr;
+          default: return Math.abs(b.est_flow_cr) - Math.abs(a.est_flow_cr);
+        }
+      });
+      return list;
+    }
+
+    function populateSectorDropdown(sectors) {
+      const sel = document.getElementById("sectorSelect");
+      const prev = state.selectedSector;
+      sel.innerHTML = '<option value="ALL">All sectors</option>';
+      sectors.forEach((sec) => {
+        const opt = document.createElement("option");
+        opt.value = sec.name;
+        opt.textContent = `${sec.name} (${sec.stocks.length})`;
+        sel.appendChild(opt);
+      });
+      sel.value = sectors.some((s) => s.name === prev) ? prev : "ALL";
+    }
+
+    function renderActiveProxy() {
+      const container = document.getElementById("activeProxyList");
+      const top5 = [...state.stocks].sort((a, b) => b.traded_value_cr - a.traded_value_cr).slice(0, 5);
+      container.innerHTML = top5.map((s) => {
+        const isUp = s.change_pct >= 0;
+        const tone = isUp ? "text-emerald-700" : "text-rose-700";
+        return `
+          <button type="button" data-open-stock="${s.symbol}" class="text-left p-3 rounded-lg border border-slate-200 bg-slate-50/70 hover:bg-white hover:border-indigo-300 transition">
+            <div class="flex items-center justify-between">
+              <span class="font-bold text-sm text-slate-900">${s.symbol}</span>
+              <span class="text-xs mono font-semibold ${tone}">${formatPct(s.change_pct)}</span>
+            </div>
+            <div class="text-xs mono text-slate-600 mt-1">₹${s.price.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</div>
+            <div class="text-[11px] mono text-slate-500 mt-0.5">Turnover ${formatCr(s.traded_value_cr, false)}</div>
+          </button>
+        `;
+      }).join("");
+      container.querySelectorAll("[data-open-stock]").forEach((btn) => {
+        btn.addEventListener("click", () => openDrawer(btn.dataset.openStock));
+      });
+    }
+
+    function renderFlowCanvas() {
+      const sectors = aggregateSectors(state.stocks);
+      const topSectors = sectors.slice(0, 6);
+      const filteredStocks = getFilteredAndSortedStocks();
+      const topStocks = filteredStocks.slice(0, 6);
+
+      // Update Market Hub & Header Breadth
+      const buyCount = state.stocks.filter((s) => s.est_flow_cr >= 0).length;
+      const sellCount = state.stocks.length - buyCount;
+      const netFlow = state.stocks.reduce((acc, s) => acc + s.est_flow_cr, 0);
+
+      document.getElementById("hdrUp").textContent = `${buyCount} buy`;
+      document.getElementById("hdrDown").textContent = `${sellCount} sell`;
+      const hdrNet = document.getElementById("hdrNetFlow");
+      hdrNet.textContent = `Net ${formatCr(netFlow)}`;
+      hdrNet.className = `font-semibold ${netFlow >= 0 ? "text-emerald-700" : "text-rose-700"}`;
+
+      document.getElementById("hubStockCount").textContent = `${state.stocks.length} STOCKS`;
+      const hubNet = document.getElementById("hubNetFlow");
+      hubNet.textContent = formatCr(netFlow);
+      hubNet.className = `text-xs mono font-semibold mt-0.5 ${netFlow >= 0 ? "text-emerald-700" : "text-rose-700"}`;
+      document.getElementById("hubBuyCount").textContent = `▲ ${buyCount} BUY PRESSURE`;
+      document.getElementById("hubSellCount").textContent = `▼ ${sellCount} SELL PRESSURE`;
+
+      const resetBtn = document.getElementById("resetSectorBtn");
+      if (state.selectedSector !== "ALL") {
+        resetBtn.classList.remove("hidden");
+        resetBtn.textContent = `Filter: ${state.selectedSector} ✕`;
+      } else {
+        resetBtn.classList.add("hidden");
+      }
+
+      // Render Middle Sector Column
+      const sectorCol = document.getElementById("sectorColumn");
+      sectorCol.innerHTML = topSectors.map((sec) => {
+        const isIn = sec.direction === "INFLOW";
+        const isSelected = state.selectedSector === sec.name;
+        const borderCls = isSelected
+          ? "border-indigo-600 ring-2 ring-indigo-500/20 bg-indigo-50/40"
+          : isIn
+            ? "border-emerald-300 bg-white"
+            : "border-rose-300 bg-white";
+        const pctCls = sec.avgChangePct >= 0 ? "text-emerald-700" : "text-rose-700";
+        return `
+          <button type="button" data-sector="${sec.name}" class="node-card w-full text-left px-3.5 py-2.5 rounded-lg border ${borderCls} flex items-center justify-between gap-2 cursor-pointer">
+            <div class="min-w-0">
+              <div class="text-sm font-bold text-slate-900 truncate">${sec.name}</div>
+              <div class="text-[11px] mono text-slate-500 truncate">${sec.stocks.length} STOCKS · ${sec.direction}</div>
+            </div>
+            <div class="text-right shrink-0">
+              <div class="text-xs mono font-bold ${pctCls}">${formatPct(sec.avgChangePct)}</div>
+              <div class="text-[11px] mono ${isIn ? "text-emerald-700" : "text-rose-700"}">${formatCr(sec.netFlowCr)}</div>
+            </div>
+          </button>
+        `;
+      }).join("");
+
+      // Render Right Stock Column
+      const stockCol = document.getElementById("stockColumn");
+      if (topStocks.length === 0) {
+        stockCol.innerHTML = '<div class="my-auto text-center text-xs text-slate-500 p-4 bg-white rounded-lg border border-slate-200">No stocks match this filter.</div>';
+      } else {
+        stockCol.innerHTML = topStocks.map((st) => {
+          const isIn = st.direction === "INFLOW";
+          const borderCls = isIn ? "border-emerald-300" : "border-rose-300";
+          const barCls = isIn ? "bg-emerald-500" : "bg-rose-500";
+          const pctCls = st.change_pct >= 0 ? "text-emerald-700" : "text-rose-700";
+          return `
+            <button type="button" data-stock="${st.symbol}" data-stock-sector="${st.sector}" class="node-card w-full text-left px-3.5 py-2 rounded-lg border ${borderCls} bg-white cursor-pointer">
+              <div class="flex items-center justify-between gap-2">
+                <span class="text-sm font-bold text-slate-900 truncate">${st.symbol}</span>
+                <span class="text-xs mono font-bold ${pctCls}">${formatPct(st.change_pct)}</span>
+              </div>
+              <div class="flex items-center justify-between text-[11px] mono text-slate-500 mt-0.5">
+                <span>${st.sector}</span>
+                <span class="${isIn ? "text-emerald-700" : "text-rose-700"}">${formatCr(st.est_flow_cr)}</span>
+              </div>
+              <div class="w-full h-1.5 bg-slate-100 rounded-full mt-1.5 overflow-hidden">
+                <div class="h-full ${barCls} rounded-full" style="width:${st.pressure_pct}%"></div>
+              </div>
+            </button>
+          `;
+        }).join("");
+      }
+
+      // Attach interactions to sector & stock nodes
+      sectorCol.querySelectorAll("[data-sector]").forEach((el) => {
+        el.addEventListener("click", () => {
+          const name = el.dataset.sector;
+          state.selectedSector = state.selectedSector === name ? "ALL" : name;
+          document.getElementById("sectorSelect").value = state.selectedSector;
+          renderAll();
+        });
+        el.addEventListener("mouseenter", () => {
+          state.hoveredEntity = { type: "sector", id: el.dataset.sector };
+          updateEdgeHighlight();
+        });
+        el.addEventListener("mouseleave", () => {
+          state.hoveredEntity = null;
+          updateEdgeHighlight();
+        });
+      });
+
+      stockCol.querySelectorAll("[data-stock]").forEach((el) => {
+        el.addEventListener("click", () => openDrawer(el.dataset.stock));
+        el.addEventListener("mouseenter", () => {
+          state.hoveredEntity = { type: "stock", id: el.dataset.stock, sector: el.dataset.stockSector };
+          updateEdgeHighlight();
+        });
+        el.addEventListener("mouseleave", () => {
+          state.hoveredEntity = null;
+          updateEdgeHighlight();
+        });
+      });
+
+      // Draw SVG Bezier curves after DOM layout settles
+      requestAnimationFrame(() => drawBezierEdges(topSectors, topStocks));
+    }
+
+    function drawBezierEdges(topSectors, topStocks) {
+      const container = document.getElementById("flowContainer");
+      const svgEl = document.getElementById("flowSvg");
+      const rect = container.getBoundingClientRect();
+      const svg = d3.select(svgEl);
+      svg.selectAll("*").remove();
+      svg.attr("viewBox", `0 0 ${rect.width} ${rect.height}`);
+
+      const hubRect = document.getElementById("hubNode").getBoundingClientRect();
+      const hubAnchor = [
+        hubRect.right - rect.left,
+        hubRect.top + hubRect.height / 2 - rect.top
+      ];
+
+      const linkGen = d3.linkHorizontal();
+      const edgeGroup = svg.append("g").attr("class", "edges");
+      const particleGroup = svg.append("g").attr("class", "particles");
+
+      const maxSecFlow = Math.max(...topSectors.map((s) => Math.abs(s.netFlowCr)), 1);
+      const maxStockFlow = Math.max(...topStocks.map((s) => Math.abs(s.est_flow_cr)), 1);
+
+      const newParticles = [];
+      const sectorAnchors = new Map();
+
+      // Hub -> Sectors
+      topSectors.forEach((sec) => {
+        const el = container.querySelector(`[data-sector="${sec.name}"]`);
+        if (!el) return;
+        const r = el.getBoundingClientRect();
+        const leftPt = [r.left - rect.left, r.top + r.height / 2 - rect.top];
+        const rightPt = [r.right - rect.left, r.top + r.height / 2 - rect.top];
+        sectorAnchors.set(sec.name, rightPt);
+
+        const color = sec.direction === "INFLOW" ? "#059669" : "#DC2626";
+        const weight = 1.5 + (Math.abs(sec.netFlowCr) / maxSecFlow) * 3.0;
+        const dPath = linkGen({ source: hubAnchor, target: leftPt });
+
+        const pathNode = edgeGroup.append("path")
+          .attr("d", dPath)
+          .attr("fill", "none")
+          .attr("stroke", color)
+          .attr("stroke-width", weight)
+          .attr("stroke-opacity", 0.34)
+          .attr("class", "edge-path")
+          .attr("data-edge-sector", sec.name)
+          .attr("data-edge-type", "hub-sector")
+          .node();
+
+        const len = pathNode.getTotalLength();
+        const count = 2 + Math.round((Math.abs(sec.netFlowCr) / maxSecFlow) * 2);
+        const speed = 0.0022 + (Math.abs(sec.netFlowCr) / maxSecFlow) * 0.0025;
+        for (let i = 0; i < count; i++) {
+          const dot = particleGroup.append("circle")
+            .attr("r", 2.5 + (Math.abs(sec.netFlowCr) / maxSecFlow) * 1.4)
+            .attr("fill", color)
+            .attr("data-edge-sector", sec.name)
+            .node();
+          newParticles.push({ pathNode, len, dot, t: i / count, speed });
+        }
+      });
+
+      // Sectors -> Stocks
+      topStocks.forEach((st) => {
+        const el = container.querySelector(`[data-stock="${st.symbol}"]`);
+        const srcPt = sectorAnchors.get(st.sector);
+        if (!el || !srcPt) return;
+        const r = el.getBoundingClientRect();
+        const targetPt = [r.left - rect.left, r.top + r.height / 2 - rect.top];
+
+        const color = st.direction === "INFLOW" ? "#059669" : "#DC2626";
+        const weight = 1.3 + (Math.abs(st.est_flow_cr) / maxStockFlow) * 2.4;
+        const dPath = linkGen({ source: srcPt, target: targetPt });
+
+        const pathNode = edgeGroup.append("path")
+          .attr("d", dPath)
+          .attr("fill", "none")
+          .attr("stroke", color)
+          .attr("stroke-width", weight)
+          .attr("stroke-opacity", 0.38)
+          .attr("class", "edge-path")
+          .attr("data-edge-sector", st.sector)
+          .attr("data-edge-stock", st.symbol)
+          .attr("data-edge-type", "sector-stock")
+          .node();
+
+        const len = pathNode.getTotalLength();
+        const count = 2;
+        const speed = 0.0028 + (Math.abs(st.est_flow_cr) / maxStockFlow) * 0.0025;
+        for (let i = 0; i < count; i++) {
+          const dot = particleGroup.append("circle")
+            .attr("r", 2.4 + (Math.abs(st.est_flow_cr) / maxStockFlow) * 1.3)
+            .attr("fill", color)
+            .attr("data-edge-sector", st.sector)
+            .attr("data-edge-stock", st.symbol)
+            .node();
+          newParticles.push({ pathNode, len, dot, t: (i / count) + 0.15, speed });
+        }
+      });
+
+      state.particles = newParticles;
+      positionParticlesOnce();
+      startParticleLoop();
+      updateEdgeHighlight();
+    }
+
+    function positionParticlesOnce() {
+      for (const p of state.particles) {
+        const pt = p.pathNode.getPointAtLength((p.t % 1) * p.len);
+        p.dot.setAttribute("cx", pt.x);
+        p.dot.setAttribute("cy", pt.y);
+      }
+    }
+
+    function startParticleLoop() {
+      if (state.rafId) cancelAnimationFrame(state.rafId);
+      function tick() {
+        if (!state.isPaused && !document.hidden) {
+          for (const p of state.particles) {
+            p.t = (p.t + p.speed) % 1;
+            const pt = p.pathNode.getPointAtLength(p.t * p.len);
+            p.dot.setAttribute("cx", pt.x);
+            p.dot.setAttribute("cy", pt.y);
+          }
+        }
+        state.rafId = requestAnimationFrame(tick);
+      }
+      state.rafId = requestAnimationFrame(tick);
+    }
+
+    function updateEdgeHighlight() {
+      const svg = document.getElementById("flowSvg");
+      const h = state.hoveredEntity;
+      svg.querySelectorAll(".edge-path").forEach((path) => {
+        if (!h) {
+          path.style.opacity = "";
+          return;
+        }
+        const edgeSec = path.getAttribute("data-edge-sector");
+        const edgeStock = path.getAttribute("data-edge-stock");
+        const active = h.type === "sector"
+          ? edgeSec === h.id
+          : (edgeStock === h.id || (!edgeStock && edgeSec === h.sector));
+        path.style.opacity = active ? "1" : "0.12";
+      });
+      svg.querySelectorAll("circle").forEach((dot) => {
+        if (!h) {
+          dot.style.opacity = "1";
+          return;
+        }
+        const edgeSec = dot.getAttribute("data-edge-sector");
+        const edgeStock = dot.getAttribute("data-edge-stock");
+        const active = h.type === "sector"
+          ? edgeSec === h.id
+          : (edgeStock === h.id || (!edgeStock && edgeSec === h.sector));
+        dot.style.opacity = active ? "1" : "0.12";
+      });
+    }
+
+    function renderStockGrid() {
+      const list = getFilteredAndSortedStocks();
+      document.getElementById("visibleCountLabel").textContent = `Showing ${list.length} of ${state.stocks.length} stocks`;
+      const grid = document.getElementById("stockGrid");
+      if (list.length === 0) {
+        grid.innerHTML = '<div class="col-span-full p-8 text-center text-sm text-slate-500 bg-white rounded-xl border border-slate-200">No stocks match your search or sector filter.</div>';
+        return;
+      }
+      grid.innerHTML = list.map((s) => {
+        const isIn = s.direction === "INFLOW";
+        const pctCls = s.change_pct >= 0 ? "text-emerald-700" : "text-rose-700";
+        const badgeCls = isIn ? "bg-emerald-50 text-emerald-800 border-emerald-200" : "bg-rose-50 text-rose-800 border-rose-200";
+        const barCls = isIn ? "bg-emerald-500" : "bg-rose-500";
+        return `
+          <button type="button" data-card-stock="${s.symbol}" class="node-card text-left p-4 rounded-xl bg-white border border-slate-200 hover:border-indigo-300 cursor-pointer">
+            <div class="flex items-start justify-between gap-2">
+              <div class="min-w-0">
+                <div class="font-bold text-slate-900 text-sm truncate">${s.symbol}</div>
+                <div class="text-xs text-slate-500 truncate">${s.sector}</div>
+              </div>
+              <div class="text-right shrink-0">
+                <div class="font-bold mono text-sm text-slate-900">₹${s.price.toLocaleString("en-IN", { minimumFractionDigits: 2 })}</div>
+                <div class="text-xs mono font-semibold ${pctCls}">${formatPct(s.change_pct)}</div>
+              </div>
+            </div>
+            <div class="mt-3 flex items-center justify-between text-[11px] mono">
+              <span class="px-2 py-0.5 rounded-md border font-medium ${badgeCls}">${formatCr(s.est_flow_cr)}</span>
+              <span class="text-slate-500">Val ${formatCr(s.traded_value_cr, false)}</span>
+            </div>
+            <div class="w-full h-1.5 bg-slate-100 rounded-full mt-2.5 overflow-hidden">
+              <div class="h-full ${barCls} rounded-full" style="width:${s.pressure_pct}%"></div>
+            </div>
+          </button>
+        `;
+      }).join("");
+
+      grid.querySelectorAll("[data-card-stock]").forEach((card) => {
+        card.addEventListener("click", () => openDrawer(card.dataset.cardStock));
+      });
+    }
+
+    function openDrawer(symbol) {
+      const s = state.stocks.find((item) => item.symbol === symbol);
+      if (!s) return;
+      state.selectedStockSymbol = symbol;
+
+      document.getElementById("drawerSymbol").textContent = s.symbol;
+      document.getElementById("drawerSector").textContent = s.sector;
+      document.getElementById("drawerName").textContent = s.name;
+      document.getElementById("drawerLtp").textContent = `₹${s.price.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`;
+
+      const chEl = document.getElementById("drawerChange");
+      chEl.textContent = `${formatPct(s.change_pct)} vs Prev Close ₹${s.prev_close.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`;
+      chEl.className = `text-xs mono font-semibold mt-0.5 ${s.change_pct >= 0 ? "text-emerald-700" : "text-rose-700"}`;
+
+      const flEl = document.getElementById("drawerFlow");
+      flEl.textContent = formatCr(s.est_flow_cr);
+      flEl.className = `text-xl font-bold mono mt-0.5 ${s.est_flow_cr >= 0 ? "text-emerald-700" : "text-rose-700"}`;
+      document.getElementById("drawerTurnover").textContent = `Turnover ${formatCr(s.traded_value_cr, false)}`;
+
+      document.getElementById("drawerLow").textContent = `₹${s.day_low.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`;
+      document.getElementById("drawerHigh").textContent = `₹${s.day_high.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`;
+      document.getElementById("drawer52Low").textContent = `₹${s.w52_low.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`;
+      document.getElementById("drawer52High").textContent = `₹${s.w52_high.toLocaleString("en-IN", { minimumFractionDigits: 2 })}`;
+
+      const span = Math.max(s.day_high - s.day_low, 0.01);
+      const posPct = Math.min(100, Math.max(4, ((s.price - s.day_low) / span) * 100));
+      const fill = document.getElementById("drawerRangeFill");
+      fill.style.width = `${posPct}%`;
+      fill.className = `h-full rounded-full ${s.est_flow_cr >= 0 ? "bg-emerald-500" : "bg-rose-500"}`;
+
+      const bidPct = Math.min(100, Math.max(0, s.bid_pct));
+      const askPct = 100 - bidPct;
+      document.getElementById("drawerBidBar").style.width = `${bidPct}%`;
+      document.getElementById("drawerAskBar").style.width = `${askPct}%`;
+      document.getElementById("drawerBidPct").textContent = `Bid ${bidPct.toFixed(1)}%`;
+      document.getElementById("drawerAskPct").textContent = `Ask ${askPct.toFixed(1)}%`;
+
+      document.getElementById("drawerBackdrop").classList.remove("hidden");
+      document.getElementById("stockDrawer").classList.remove("hidden");
+
+      // Render Chart.js Session Key Levels chart
+      const ctx = document.getElementById("drawerChart").getContext("2d");
+      if (state.drawerChart) state.drawerChart.destroy();
+      const accentColor = s.change_pct >= 0 ? "#059669" : "#DC2626";
+      state.drawerChart = new Chart(ctx, {
+        type: "bar",
+        data: {
+          labels: ["Prev Close", "Day Low", "LTP", "Day High"],
+          datasets: [{
+            label: "Price (₹)",
+            data: [s.prev_close, s.day_low, s.price, s.day_high],
+            backgroundColor: ["#94A3B8", "#CBD5E1", accentColor, "#64748B"],
+            borderRadius: 6,
+            maxBarThickness: 42
+          }]
+        },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          plugins: {
+            legend: { display: false },
+            tooltip: {
+              callbacks: {
+                label: (c) => `₹${Number(c.raw).toLocaleString("en-IN", { minimumFractionDigits: 2 })}`
+              }
+            }
+          },
+          scales: {
+            y: {
+              beginAtZero: false,
+              suggestedMin: Math.min(s.prev_close, s.day_low) * 0.992,
+              suggestedMax: Math.max(s.prev_close, s.day_high) * 1.008,
+              ticks: { font: { family: "JetBrains Mono", size: 11 } }
+            },
+            x: {
+              grid: { display: false },
+              ticks: { font: { family: "Inter", size: 11 } }
+            }
+          }
+        }
+      });
+    }
+
+    function closeDrawer() {
+      state.selectedStockSymbol = null;
+      document.getElementById("drawerBackdrop").classList.add("hidden");
+      document.getElementById("stockDrawer").classList.add("hidden");
+    }
+
+    function renderAll() {
+      const sectors = aggregateSectors(state.stocks);
+      populateSectorDropdown(sectors);
+      renderActiveProxy();
+      renderFlowCanvas();
+      renderStockGrid();
+    }
+
+    function initApp() {
+      state.stocks = computeFlowMetrics(INITIAL_STOCKS);
+      renderAll();
+
+      // Controls
+      document.getElementById("searchInput").addEventListener("input", (e) => {
+        state.searchQuery = e.target.value;
+        renderFlowCanvas();
+        renderStockGrid();
+      });
+
+      document.getElementById("sectorSelect").addEventListener("change", (e) => {
+        state.selectedSector = e.target.value;
+        renderFlowCanvas();
+        renderStockGrid();
+      });
+
+      document.getElementById("sortSelect").addEventListener("change", (e) => {
+        state.sortMode = e.target.value;
+        renderFlowCanvas();
+        renderStockGrid();
+      });
+
+      document.getElementById("hubNode").addEventListener("click", () => {
+        state.selectedSector = "ALL";
+        document.getElementById("sectorSelect").value = "ALL";
+        renderAll();
+      });
+
+      document.getElementById("resetSectorBtn").addEventListener("click", () => {
+        state.selectedSector = "ALL";
+        document.getElementById("sectorSelect").value = "ALL";
+        renderAll();
+      });
+
+      document.getElementById("pauseMotionBtn").addEventListener("click", (e) => {
+        state.isPaused = !state.isPaused;
+        e.currentTarget.textContent = state.isPaused ? "Resume motion" : "Pause motion";
+      });
+
+      // Top Institutional Strip Tabs
+      const tabFii = document.getElementById("tabFiiDii");
+      const tabProxy = document.getElementById("tabActiveProxy");
+      const panelFii = document.getElementById("panelFiiDii");
+      const panelProxy = document.getElementById("panelActiveProxy");
+      const instSub = document.getElementById("instSubtitle");
+
+      tabFii.addEventListener("click", () => {
+        state.instTab = "fii_dii";
+        tabFii.className = "px-3 py-1 rounded-md bg-white text-slate-900 shadow-sm transition";
+        tabProxy.className = "px-3 py-1 rounded-md text-slate-600 hover:text-slate-900 transition";
+        panelFii.classList.remove("hidden");
+        panelProxy.classList.add("hidden");
+        instSub.textContent = "NSE/BSE Provisional Cash & F&O · 02 Dec 2026";
+      });
+
+      tabProxy.addEventListener("click", () => {
+        state.instTab = "active_proxy";
+        tabProxy.className = "px-3 py-1 rounded-md bg-white text-slate-900 shadow-sm transition";
+        tabFii.className = "px-3 py-1 rounded-md text-slate-600 hover:text-slate-900 transition";
+        panelProxy.classList.remove("hidden");
+        panelFii.classList.add("hidden");
+        instSub.textContent = "Live Intraday Institutional Proxy · Top Traded Value (INDmoney MCP)";
+      });
+
+      // Drawer close handlers
+      document.getElementById("closeDrawerBtn").addEventListener("click", closeDrawer);
+      document.getElementById("drawerBackdrop").addEventListener("click", closeDrawer);
+
+      // Import JSON Modal
+      const importBackdrop = document.getElementById("importModalBackdrop");
+      const importErr = document.getElementById("importError");
+      const importInput = document.getElementById("importJsonInput");
+
+      document.getElementById("openImportBtn").addEventListener("click", () => {
+        importErr.classList.add("hidden");
+        importBackdrop.classList.remove("hidden");
+      });
+
+      function closeImport() {
+        importBackdrop.classList.add("hidden");
+      }
+
+      document.getElementById("closeImportBtn").addEventListener("click", closeImport);
+      document.getElementById("cancelImportBtn").addEventListener("click", closeImport);
+
+      document.getElementById("restoreDefaultBtn").addEventListener("click", () => {
+        state.stocks = computeFlowMetrics(INITIAL_STOCKS);
+        state.selectedSector = "ALL";
+        document.getElementById("statusBadge").innerHTML = '<span class="w-2 h-2 rounded-full bg-amber-500"></span> Snapshot · 03 Dec 2026 Close';
+        renderAll();
+        closeImport();
+      });
+
+      document.getElementById("applyImportBtn").addEventListener("click", () => {
+        try {
+          const parsed = JSON.parse(importInput.value.trim());
+          const arr = Array.isArray(parsed) ? parsed : parsed.stocks;
+          if (!Array.isArray(arr) || arr.length === 0) {
+            throw new Error("Provide a non-empty JSON array or { stocks: [...] } object.");
+          }
+          state.stocks = computeFlowMetrics(arr);
+          state.selectedSector = "ALL";
+          document.getElementById("statusBadge").innerHTML = '<span class="w-2 h-2 rounded-full bg-emerald-500"></span> Imported Custom Snapshot';
+          renderAll();
+          closeImport();
+        } catch (err) {
+          importErr.textContent = `Invalid JSON: ${err.message}`;
+          importErr.classList.remove("hidden");
+        }
+      });
+
+      // Redraw Bezier paths smoothly on window resize
+      let resizeTimer = null;
+      window.addEventListener("resize", () => {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => renderFlowCanvas(), 120);
+      });
+    }
+
+    window.addEventListener("DOMContentLoaded", initApp);
+  </script>
+</body>
+</html>
