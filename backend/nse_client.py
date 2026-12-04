@@ -9,10 +9,13 @@ import io
 import time
 from datetime import datetime
 from typing import Any, Dict, List
+from urllib.parse import quote
 import httpx
 
 NSE_HOME = "https://www.nseindia.com"
+NSE_INDEX_URL = "https://www.nseindia.com/api/equity-stockIndices?index={index}"
 NSE_NIFTY50_URL = "https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050"
+NSE_BANKNIFTY_URL = "https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%20BANK"
 NSE_FIIDII_URL = "https://www.nseindia.com/api/fiidiiTradeReact"
 NSE_LARGEDEALS_URL = "https://www.nseindia.com/api/snapshot-capital-market-largedeal"
 NSE_PARTICIPANT_OI_URL = "https://nsearchives.nseindia.com/content/nsccl/fao_participant_oi_{ddmmyyyy}.csv"
@@ -59,9 +62,16 @@ class NSEClient:
         resp.raise_for_status()
         return resp.json()
 
-    async def fetch_nifty50(self) -> List[Dict[str, Any]]:
-        payload = await self._get_json(NSE_NIFTY50_URL)
+    async def fetch_index(self, index_name: str) -> List[Dict[str, Any]]:
+        url = NSE_INDEX_URL.format(index=quote(index_name, safe=""))
+        payload = await self._get_json(url)
         return payload.get("data", [])
+
+    async def fetch_nifty50(self) -> List[Dict[str, Any]]:
+        return await self.fetch_index("NIFTY 50")
+
+    async def fetch_banknifty(self) -> List[Dict[str, Any]]:
+        return await self.fetch_index("NIFTY BANK")
 
     async def fetch_fii_dii_cash(self) -> List[Dict[str, Any]]:
         """Daily provisional FII/FPI and DII cash market buy/sell/net totals (INR Cr)."""

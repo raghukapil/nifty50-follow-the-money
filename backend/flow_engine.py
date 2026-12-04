@@ -4,14 +4,34 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional, Tuple
 
-SECTORS_PATH = Path(__file__).parent / "nifty50_sectors.json"
+BASE_DIR = Path(__file__).parent
+SECTORS_PATH = BASE_DIR / "nifty50_sectors.json"
+BANKNIFTY_SECTORS_PATH = BASE_DIR / "banknifty_sectors.json"
+INDICES_CONFIG_PATH = BASE_DIR / "indices_config.json"
+
 SECTOR_MAP: Dict[str, str] = json.loads(SECTORS_PATH.read_text(encoding="utf-8"))
+BANKNIFTY_SECTOR_MAP: Dict[str, str] = json.loads(BANKNIFTY_SECTORS_PATH.read_text(encoding="utf-8"))
 
 
-def compute_stock_flow(raw: Dict[str, Any]) -> Dict[str, Any]:
+def load_indices_config() -> List[Dict[str, Any]]:
+    raw_cfg: List[Dict[str, Any]] = json.loads(INDICES_CONFIG_PATH.read_text(encoding="utf-8"))
+    resolved: List[Dict[str, Any]] = []
+    for entry in raw_cfg:
+        sectors = entry.get("sectors")
+        if sectors is None and entry.get("sectors_file"):
+            sectors = json.loads((BASE_DIR / entry["sectors_file"]).read_text(encoding="utf-8"))
+        resolved.append({**entry, "sectors": sectors or {}})
+    return resolved
+
+
+INDICES_CONFIG: List[Dict[str, Any]] = load_indices_config()
+
+
+def compute_stock_flow(raw: Dict[str, Any], sector_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Compute intraday Money Flow Multiplier and signed estimated flow (INR Cr)."""
+    mapping = sector_map if sector_map is not None else SECTOR_MAP
     symbol = str(raw.get("symbol", "")).upper().strip()
     price = float(raw.get("price") or raw.get("lastPrice") or 0.0)
     prev_close = float(raw.get("prev_close") or raw.get("previousClose") or price)
@@ -39,7 +59,7 @@ def compute_stock_flow(raw: Dict[str, Any]) -> Dict[str, Any]:
     return {
         "symbol": symbol,
         "name": raw.get("name") or raw.get("meta", {}).get("companyName") or symbol,
-        "sector": raw.get("sector") or SECTOR_MAP.get(symbol, "OTHER"),
+        "sector": raw.get("sector") or mapping.get(symbol, "OTHER"),
         "price": round(price, 2),
         "prev_close": round(prev_close, 2),
         "day_low": round(day_low, 2),
@@ -56,9 +76,48 @@ def compute_stock_flow(raw: Dict[str, Any]) -> Dict[str, Any]:
     }
 
 
-def build_flow_snapshot(raw_stocks: List[Dict[str, Any]], market_status: str = "LIVE") -> Dict[str, Any]:
+def build_flow_snapshot(
+    raw_stocks: List[Dict[str, Any]],
+    market_status: str = "LIVE",
+    index_symbols: Tuple[str, ...] = ("NIFTY 50", "^NSEI"),
+    index_label: str = "NIFTY 50",
+    sector_map: Optional[Dict[str, str]] = None,
+) -> Dict[str, Any]:
     """Build complete market -> sectors -> stocks payload for WebSocket broadcast."""
-    stocks = [compute_stock_flow(item) for item in raw_stocks if item.get("symbol") != "NIFTY 50"]
+    upper_index_syms = {s.upper() for s in index_symbols}
+    index_row = next(
+        (item for item in raw_stocks if str(item.get("symbol", "")).upper() in upper_index_syms),
+        None,
+    )
+    index_info = None
+    if index_row:
+        idx_price = float(index_row.get("price") or index_row.get("lastPrice") or 0.0)
+        idx_prev = float(index_row.get("prev_close") or index_row.get("previousClose") or idx_price)
+        idx_change = (
+            float(index_row.get("change"))
+            if index_row.get("change") is not None
+            else (idx_price - idx_prev)
+        )
+        idx_pct = (
+            float(index_row.get("change_pct"))
+            if index_row.get("change_pct") is not None
+            else float(index_row.get("pChange"))
+            if index_row.get("pChange") is not None
+            else (((idx_price - idx_prev) / idx_prev) * 100.0 if idx_prev else 0.0)
+        )
+        index_info = {
+            "symbol": index_label,
+            "price": round(idx_price, 2),
+            "prev_close": round(idx_prev, 2),
+            "change": round(idx_change, 2),
+            "change_pct": round(idx_pct, 2),
+        }
+
+    stocks = [
+        compute_stock_flow(item, sector_map=sector_map)
+        for item in raw_stocks
+        if str(item.get("symbol", "")).upper() not in upper_index_syms
+    ]
 
     sector_buckets: Dict[str, List[Dict[str, Any]]] = {}
     for st in stocks:
@@ -85,6 +144,7 @@ def build_flow_snapshot(raw_stocks: List[Dict[str, Any]], market_status: str = "
 
     return {
         "market_status": market_status,
+        "index": index_info,
         "breadth": {
             "total": len(stocks),
             "buy_pressure": buy_pressure,

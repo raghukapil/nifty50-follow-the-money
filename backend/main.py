@@ -1,4 +1,4 @@
-"""FastAPI backend: 3-5s NSE Nifty 50 poller, WebSocket broadcaster, EOD FII/DII, and INDmoney MCP bridge."""
+"""FastAPI backend: NSE Nifty 50 poller (with Yahoo Finance fallback), WebSocket broadcaster, and EOD FII/DII."""
 
 from __future__ import annotations
 
@@ -12,8 +12,7 @@ import httpx
 from fastapi import FastAPI, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
 
-from flow_engine import SECTOR_MAP, build_flow_snapshot
-from indmoney_mcp_client import INDmoneyMCPBridge
+from flow_engine import INDICES_CONFIG, SECTOR_MAP, build_flow_snapshot
 from nse_client import NSEClient
 from yahoo_client import YahooFinanceClient
 
@@ -21,10 +20,22 @@ IST = timezone(timedelta(hours=5, minutes=30))
 
 nse = NSEClient()
 yahoo = YahooFinanceClient()
-indmcp = INDmoneyMCPBridge()
 clients: Set[WebSocket] = set()
-latest_snapshot: Dict[str, Any] = {"market_status": "INITIALIZING", "breadth": {}, "top_sectors": [], "stocks": []}
+EMPTY_SNAPSHOT: Dict[str, Any] = {"market_status": "INITIALIZING", "breadth": {}, "top_sectors": [], "stocks": []}
+index_snapshots: Dict[str, Dict[str, Any]] = {
+    cfg["key"]: dict(EMPTY_SNAPSHOT) for cfg in INDICES_CONFIG
+}
+available_indices_meta = [{"key": cfg["key"], "label": cfg["label"]} for cfg in INDICES_CONFIG]
 latest_institutional: Dict[str, Any] = {"fii_dii_cash": [], "bulk_deals": [], "block_deals": [], "updated_at_ist": None}
+
+
+def combined_snapshot_payload() -> Dict[str, Any]:
+    primary = index_snapshots.get("NIFTY 50", dict(EMPTY_SNAPSHOT))
+    return {
+        **primary,
+        "available_indices": available_indices_meta,
+        "indices": index_snapshots,
+    }
 
 
 def is_market_hours() -> bool:
@@ -47,17 +58,34 @@ async def broadcast(payload: Dict[str, Any]) -> None:
 
 
 async def poll_nse_loop() -> None:
-    global latest_snapshot
     nse_blocked_until = 0.0
     error_backoff = 15
+    closed_snapshot_fetched = False
+    unique_tickers: Dict[str, str] = {}
+    for cfg in INDICES_CONFIG:
+        unique_tickers[cfg["yahoo_ticker"]] = cfg["nse_name"]
+        for sym in cfg["sectors"].keys():
+            unique_tickers[f"{sym}.NS"] = sym
+
     while True:
-        raw = None
+        market_open = is_market_hours()
+        if market_open:
+            closed_snapshot_fetched = False
+        elif closed_snapshot_fetched:
+            await asyncio.sleep(60)
+            continue
+
+        raw_by_index: Dict[str, Any] = {}
         source = "NSE"
         now_mono = time.monotonic()
 
         if now_mono >= nse_blocked_until:
             try:
-                raw = await nse.fetch_nifty50()
+                results = await asyncio.gather(
+                    *(nse.fetch_index(cfg["nse_name"]) for cfg in INDICES_CONFIG)
+                )
+                for cfg, rows in zip(INDICES_CONFIG, results):
+                    raw_by_index[cfg["key"]] = rows
             except httpx.HTTPStatusError as exc:
                 cooldown = 600 if exc.response.status_code == 403 else 60
                 nse_blocked_until = now_mono + cooldown
@@ -66,30 +94,57 @@ async def poll_nse_loop() -> None:
                 nse_blocked_until = now_mono + 60
                 print(f"[NSE Poller] error ({exc}); switching to Yahoo Finance fallback for 60s.")
 
-        if raw is None:
+        if not raw_by_index:
             source = "YAHOO_FINANCE"
             try:
-                raw = await yahoo.fetch_nifty50(SECTOR_MAP.keys())
+                quotes = await yahoo.fetch_quotes_map(unique_tickers)
+                for cfg in INDICES_CONFIG:
+                    rows = []
+                    idx_quote = quotes.get(cfg["yahoo_ticker"])
+                    if idx_quote:
+                        rows.append({**idx_quote, "symbol": cfg["nse_name"]})
+                    for sym in cfg["sectors"].keys():
+                        st_quote = quotes.get(f"{sym}.NS")
+                        if st_quote:
+                            rows.append(st_quote)
+                    if rows:
+                        raw_by_index[cfg["key"]] = rows
             except Exception as exc:
                 print(f"[Yahoo Fallback] error: {exc}")
-                raw = []
 
-        if raw:
-            status = "LIVE" if is_market_hours() else "CLOSED"
-            snap = build_flow_snapshot(raw, market_status=status)
-            snap["source"] = source
-            snap["updated_at_ist"] = datetime.now(IST).isoformat(timespec="seconds")
-            latest_snapshot = snap
-            await broadcast(latest_snapshot)
+        if raw_by_index:
+            market_open = is_market_hours()
+            status = "LIVE" if market_open else "CLOSED"
+            ts_ist = datetime.now(IST).isoformat(timespec="seconds")
+
+            for cfg in INDICES_CONFIG:
+                key = cfg["key"]
+                rows = raw_by_index.get(key)
+                if not rows:
+                    continue
+                snap = build_flow_snapshot(
+                    rows,
+                    market_status=status,
+                    index_symbols=(cfg["nse_name"], key, cfg["yahoo_ticker"]),
+                    index_label=key,
+                    sector_map=cfg["sectors"],
+                )
+                snap["source"] = source
+                snap["updated_at_ist"] = ts_ist
+                index_snapshots[key] = snap
+
+            await broadcast(combined_snapshot_payload())
             error_backoff = 15
-            sleep_s = (4 if source == "NSE" else 15) if is_market_hours() else 60
+            if not market_open:
+                closed_snapshot_fetched = True
+                print("[Poller] Market closed; fetched closing snapshot and paused live polling until next market open.")
+            sleep_s = (6 if source == "NSE" else 20) if market_open else 60
             await asyncio.sleep(sleep_s)
         else:
-            latest_snapshot = {
-                **latest_snapshot,
-                "error": "Unable to fetch Nifty 50 quotes from NSE or Yahoo Finance.",
-            }
-            await broadcast(latest_snapshot)
+            err_msg = "Unable to fetch Indian market index quotes from NSE or Yahoo Finance."
+            for key in list(index_snapshots.keys()):
+                index_snapshots[key] = {**index_snapshots[key], "error": err_msg}
+            await broadcast(combined_snapshot_payload())
             await asyncio.sleep(error_backoff)
             error_backoff = min(error_backoff * 2, 120)
 
@@ -135,26 +190,18 @@ app.add_middleware(
 
 
 @app.get("/api/snapshot")
-async def get_snapshot() -> Dict[str, Any]:
-    return latest_snapshot
+async def get_snapshot(index: str = "ALL") -> Dict[str, Any]:
+    norm = index.strip().upper().replace("_", " ")
+    if norm in index_snapshots:
+        return index_snapshots[norm]
+    if norm == "NIFTY BANK":
+        return index_snapshots.get("BANK NIFTY", combined_snapshot_payload())
+    return combined_snapshot_payload()
 
 
 @app.get("/api/institutional/summary")
 async def get_institutional_summary() -> Dict[str, Any]:
-    active_proxy = None
-    if indmcp.is_configured():
-        try:
-            active_proxy = await indmcp.fetch_most_active_proxy(limit=10)
-        except Exception as exc:
-            active_proxy = {"error": str(exc)}
-    return {**latest_institutional, "most_active_proxy": active_proxy}
-
-
-@app.get("/api/stock/{symbol}/detail")
-async def get_stock_detail(symbol: str) -> Dict[str, Any]:
-    if not indmcp.is_configured():
-        return {"symbol": symbol.upper(), "note": "Set INDMCP_TOKEN to fetch live 5-level depth and intraday candles."}
-    return await indmcp.fetch_stock_depth_and_candles(symbol)
+    return latest_institutional
 
 
 @app.websocket("/ws/flow")
@@ -162,7 +209,7 @@ async def ws_flow(websocket: WebSocket) -> None:
     await websocket.accept()
     clients.add(websocket)
     try:
-        await websocket.send_json(latest_snapshot)
+        await websocket.send_json(combined_snapshot_payload())
         while True:
             await websocket.receive_text()
     except WebSocketDisconnect:

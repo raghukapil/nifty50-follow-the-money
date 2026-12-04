@@ -1,23 +1,46 @@
 import React, { useEffect, useMemo, useState } from "react";
-import FlowCanvas from "./components/FlowCanvas";
+import FlowField from "./components/FlowField";
 import StockDrawer from "./components/StockDrawer";
-import { FlowSnapshot, InstitutionalSummary, StockFlow } from "./types";
+import { FlowSnapshot, IndexKey, IndexMeta, InstitutionalSummary, StockFlow } from "./types";
 import { formatCr, formatPct, formatPrice } from "./utils/format";
 
 const WS_URL = "ws://localhost:8000/ws/flow";
 const API_BASE = "http://localhost:8000";
 
+const DEFAULT_INDICES: IndexMeta[] = [
+  { key: "NIFTY 50", label: "Nifty 50" },
+  { key: "BANK NIFTY", label: "Bank Nifty" },
+];
+
+type NavTab = "flows" | "explorer" | "sectors" | "institutional" | "watchlist";
 type SortMode = "abs_flow" | "inflow" | "outflow" | "change_pct" | "value";
 
 export default function App() {
-  const [snapshot, setSnapshot] = useState<FlowSnapshot | null>(null);
+  const [payload, setPayload] = useState<FlowSnapshot | null>(null);
   const [institutional, setInstitutional] = useState<InstitutionalSummary | null>(null);
-  const [instTab, setInstTab] = useState<"fii_dii" | "active_proxy">("fii_dii");
+  const [activeNav, setActiveNav] = useState<NavTab>("flows");
+  const [selectedIndex, setSelectedIndex] = useState<IndexKey>("NIFTY 50");
+  const [timeframe, setTimeframe] = useState<string>("Today");
   const [selectedSector, setSelectedSector] = useState<string>("ALL");
   const [searchQuery, setSearchQuery] = useState<string>("");
   const [sortMode, setSortMode] = useState<SortMode>("abs_flow");
-  const [isPaused, setIsPaused] = useState<boolean>(false);
   const [drawerSymbol, setDrawerSymbol] = useState<string | null>(null);
+  const [watchlist, setWatchlist] = useState<string[]>(() => {
+    try {
+      const saved = localStorage.getItem("nifty50_watchlist");
+      return saved ? JSON.parse(saved) : ["HDFCBANK", "RELIANCE", "TCS", "INFY"];
+    } catch {
+      return ["HDFCBANK", "RELIANCE", "TCS", "INFY"];
+    }
+  });
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("nifty50_watchlist", JSON.stringify(watchlist));
+    } catch {
+      // ignore storage errors
+    }
+  }, [watchlist]);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -29,7 +52,7 @@ export default function App() {
       ws = new WebSocket(WS_URL);
       ws.onmessage = (evt) => {
         retryMs = 2000;
-        setSnapshot(JSON.parse(evt.data));
+        setPayload(JSON.parse(evt.data));
       };
       ws.onclose = () => {
         if (!alive) return;
@@ -42,7 +65,7 @@ export default function App() {
     fetch(`${API_BASE}/api/snapshot`)
       .then((r) => r.json())
       .then((data: FlowSnapshot) => {
-        if (data?.stocks?.length) setSnapshot(data);
+        if (data?.stocks?.length || data?.indices) setPayload(data);
       })
       .catch(() => null);
 
@@ -58,27 +81,44 @@ export default function App() {
     };
   }, []);
 
+  const availableIndices: IndexMeta[] = useMemo(() => {
+    if (payload?.available_indices?.length) {
+      return payload.available_indices;
+    }
+    if (payload?.indices) {
+      return Object.keys(payload.indices).map((k) => ({ key: k, label: k }));
+    }
+    return DEFAULT_INDICES;
+  }, [payload]);
+
+  const snapshot: FlowSnapshot | null = useMemo(() => {
+    if (!payload) return null;
+    if (payload.indices?.[selectedIndex]) {
+      return payload.indices[selectedIndex] ?? null;
+    }
+    return selectedIndex === "NIFTY 50" ? payload : null;
+  }, [payload, selectedIndex]);
+
+  const handleSelectIndex = (idx: IndexKey) => {
+    setSelectedIndex(idx);
+    setSelectedSector("ALL");
+    setDrawerSymbol(null);
+  };
+
   const stocks = snapshot?.stocks ?? [];
   const allSectors = snapshot?.all_sectors ?? snapshot?.top_sectors ?? [];
-  const topSectors = useMemo(() => {
-    const base = (snapshot?.top_sectors ?? []).slice(0, 6);
-    if (selectedSector === "ALL" || base.some((s) => s.name === selectedSector)) {
-      return base;
-    }
-    const chosen = allSectors.find((s) => s.name === selectedSector);
-    return chosen ? [chosen, ...base.slice(0, 5)] : base;
-  }, [snapshot?.top_sectors, allSectors, selectedSector]);
 
   const filteredStocks = useMemo(() => {
     const q = searchQuery.trim().toLowerCase();
     const list = stocks.filter((s) => {
       const matchesSector = selectedSector === "ALL" || s.sector === selectedSector;
+      const matchesWatch = activeNav !== "watchlist" || watchlist.includes(s.symbol);
       const matchesQuery =
         !q ||
         s.symbol.toLowerCase().includes(q) ||
         s.name.toLowerCase().includes(q) ||
         s.sector.toLowerCase().includes(q);
-      return matchesSector && matchesQuery;
+      return matchesSector && matchesWatch && matchesQuery;
     });
     list.sort((a, b) => {
       switch (sortMode) {
@@ -95,218 +135,423 @@ export default function App() {
       }
     });
     return list;
-  }, [stocks, selectedSector, searchQuery, sortMode]);
-
-  const topActiveByValue = useMemo(
-    () => [...stocks].sort((a, b) => b.traded_value_cr - a.traded_value_cr).slice(0, 5),
-    [stocks]
-  );
+  }, [stocks, selectedSector, searchQuery, sortMode, activeNav, watchlist]);
 
   const drawerStock: StockFlow | null = useMemo(
     () => (drawerSymbol ? stocks.find((s) => s.symbol === drawerSymbol) ?? null : null),
     [stocks, drawerSymbol]
   );
 
-  if (!snapshot) {
-    return (
-      <div className="empty-state">
-        Connecting to live Nifty 50 stream (<code>{WS_URL}</code>)...
-      </div>
+  const toggleWatch = (symbol: string) => {
+    setWatchlist((prev) =>
+      prev.includes(symbol) ? prev.filter((s) => s !== symbol) : [...prev, symbol]
     );
-  }
+  };
 
-  const buyCount = snapshot.breadth?.buy_pressure ?? 0;
-  const sellCount = snapshot.breadth?.sell_pressure ?? 0;
-  const netFlow = snapshot.breadth?.net_flow_cr ?? 0;
-  const totalCount = snapshot.breadth?.total ?? stocks.length;
-  const statusCls =
-    snapshot.market_status === "LIVE"
-      ? "pill pill-live"
-      : snapshot.market_status === "CLOSED"
-        ? "pill pill-closed"
-        : "pill";
+  const buyCount = snapshot?.breadth?.buy_pressure ?? 0;
+  const sellCount = snapshot?.breadth?.sell_pressure ?? 0;
+  const totalCount = snapshot?.breadth?.total ?? stocks.length;
+  const netFlow = snapshot?.breadth?.net_flow_cr ?? 0;
+  const buyPct = totalCount > 0 ? ((buyCount / totalCount) * 100).toFixed(1) : "0.0";
+  const positiveSectorsCount = allSectors.filter((s) => s.net_flow_cr >= 0).length;
+  const mostActiveSector = allSectors[0];
+  const topLeaders = useMemo(
+    () => [...stocks].sort((a, b) => Math.abs(b.est_flow_cr) - Math.abs(a.est_flow_cr)).slice(0, 5),
+    [stocks]
+  );
+
+  const updatedTimeLabel = snapshot?.updated_at_ist
+    ? snapshot.updated_at_ist.slice(11, 19) + " IST"
+    : "Connecting…";
+  const todayLabel = new Date()
+    .toLocaleDateString("en-GB", {
+      weekday: "short",
+      day: "2-digit",
+      month: "short",
+      year: "numeric",
+    })
+    .toUpperCase();
 
   return (
-    <>
-      <header className="app-header">
-        <div className="app-header-inner">
-          <div className="brand">
-            <div className="brand-badge">N50</div>
-            <div>
-              <h1 className="brand-title">Nifty 50 · Follow the Money</h1>
-              <p className="brand-sub">Market → Sectors → Stock Order Flow &amp; Institutional Pulse</p>
-            </div>
-          </div>
-
-          <div className="header-pills">
-            <span className={statusCls}>
-              <span className="dot" />
-              {snapshot.market_status}
-              {snapshot.source ? ` · ${snapshot.source}` : ""}
-            </span>
-            <div className="pill mono">
-              <span className="inflow-text">{buyCount} buy</span>
-              <span>·</span>
-              <span className="outflow-text">{sellCount} sell</span>
-              <span>·</span>
-              <span className={netFlow >= 0 ? "inflow-text" : "outflow-text"}>
-                Net {formatCr(netFlow)}
-              </span>
-            </div>
+    <div className="layout">
+      {/* Left Navigation Rail */}
+      <aside className="rail">
+        <div className="logo">
+          <div className="logo-icon">↗</div>
+          <div>
+            current
+            <small>MARKET JOURNAL</small>
           </div>
         </div>
-      </header>
 
-      <main className="app-main">
-        {/* Top Institutional Pulse Strip */}
-        <section className="card-panel">
-          <div className="panel-header">
-            <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
-              <span className="eyebrow">Institutional Pulse</span>
-              <span style={{ color: "#cbd5e1" }}>|</span>
-              <span style={{ fontSize: 12, color: "#64748b" }}>
-                {instTab === "fii_dii"
-                  ? "NSE Provisional FII/DII Cash & Large Deals"
-                  : "Top Constituents by Traded Value / INDmoney MCP Proxy"}
-              </span>
-            </div>
-            <div className="tab-group">
-              <button
-                type="button"
-                className={`tab-btn ${instTab === "fii_dii" ? "active" : ""}`}
-                onClick={() => setInstTab("fii_dii")}
-              >
-                FII / DII (EOD)
-              </button>
-              <button
-                type="button"
-                className={`tab-btn ${instTab === "active_proxy" ? "active" : ""}`}
-                onClick={() => setInstTab("active_proxy")}
-              >
-                Live Active Proxy
-              </button>
-            </div>
+        <div className="rail-label">Workspace</div>
+        <nav className="nav">
+          <button
+            type="button"
+            className={activeNav === "flows" ? "active" : ""}
+            onClick={() => setActiveNav("flows")}
+          >
+            <span className="nav-icon">◉</span>
+            <span>Market flows</span>
+          </button>
+          <button
+            type="button"
+            className={activeNav === "explorer" ? "active" : ""}
+            onClick={() => setActiveNav("explorer")}
+          >
+            <span className="nav-icon">⌁</span>
+            <span>Stock explorer</span>
+          </button>
+          <button
+            type="button"
+            className={activeNav === "sectors" ? "active" : ""}
+            onClick={() => setActiveNav("sectors")}
+          >
+            <span className="nav-icon">▦</span>
+            <span>Sector map</span>
+          </button>
+          <button
+            type="button"
+            className={activeNav === "institutional" ? "active" : ""}
+            onClick={() => setActiveNav("institutional")}
+          >
+            <span className="nav-icon">◷</span>
+            <span>Institutional</span>
+          </button>
+        </nav>
+
+        <div className="rail-label">Your market</div>
+        <nav className="nav">
+          <button
+            type="button"
+            className={activeNav === "watchlist" ? "active" : ""}
+            onClick={() => setActiveNav("watchlist")}
+          >
+            <span className="nav-icon">＋</span>
+            <span>Watchlist ({watchlist.length})</span>
+          </button>
+        </nav>
+
+        <div className="rail-note">
+          <strong>Reading the current</strong>
+          Flow shows traded value direction and intensity. Use it alongside price action and volume.
+        </div>
+      </aside>
+
+      {/* Main Content */}
+      <main className="main">
+        <header className="topline">
+          <div className="market-tag">
+            <i className={`live ${snapshot?.market_status === "LIVE" ? "" : "closed"}`} />
+            <span>INDIA · NSE</span>
+            <span>/</span>
+            <span>
+              {snapshot?.market_status === "LIVE"
+                ? "MARKET OPEN"
+                : snapshot?.market_status || "INITIALIZING"}
+              {snapshot?.source ? ` · ${snapshot.source}` : ""}
+            </span>
           </div>
+          <div className="top-right">
+            <span>
+              LAST UPDATED <b>{updatedTimeLabel}</b>
+            </span>
+            <b>{todayLabel}</b>
+          </div>
+        </header>
 
-          <div className="inst-body">
-            {instTab === "fii_dii" ? (
-              institutional?.fii_dii_cash?.length ? (
-                <div className="inst-grid">
-                  {institutional.fii_dii_cash.map((row, idx) => {
-                    const net = Number(row.netValue ?? 0);
-                    return (
-                      <div key={idx} className={`inst-box ${net >= 0 ? "inflow" : "outflow"}`}>
-                        <div style={{ fontSize: 12, color: "#475569", fontWeight: 600 }}>
-                          {row.category || "Category"}
-                        </div>
-                        <div className={`mono ${net >= 0 ? "inflow-text" : "outflow-text"}`} style={{ fontSize: 18, fontWeight: 700, marginTop: 4 }}>
-                          {formatCr(net)}
-                        </div>
-                        <div style={{ fontSize: 11, color: "#64748b", marginTop: 3 }}>
-                          {row.date || "Latest NSE EOD"}
-                        </div>
-                      </div>
-                    );
-                  })}
-                </div>
-              ) : (
-                <div style={{ fontSize: 12.5, color: "#64748b" }}>
-                  NSE FII/DII cash summary is currently unavailable (NSE blocks direct automated polling on some networks).
-                </div>
-              )
-            ) : topActiveByValue.length > 0 ? (
-              <div className="inst-grid">
-                {topActiveByValue.map((s) => (
-                  <button
-                    key={s.symbol}
-                    type="button"
-                    className="inst-box"
-                    style={{ textAlign: "left", cursor: "pointer" }}
-                    onClick={() => setDrawerSymbol(s.symbol)}
-                  >
-                    <div className="node-row">
-                      <span style={{ fontWeight: 700, fontSize: 13 }}>{s.symbol}</span>
-                      <span className={`mono ${s.change_pct >= 0 ? "inflow-text" : "outflow-text"}`} style={{ fontSize: 12, fontWeight: 600 }}>
-                        {formatPct(s.change_pct)}
-                      </span>
-                    </div>
-                    <div className="mono" style={{ fontSize: 12, color: "#475569", marginTop: 4 }}>
-                      {formatPrice(s.price)}
-                    </div>
-                    <div className="mono" style={{ fontSize: 11, color: "#64748b", marginTop: 2 }}>
-                      Turnover {formatCr(s.traded_value_cr, false)}
-                    </div>
-                  </button>
-                ))}
-              </div>
-            ) : (
-              <div style={{ fontSize: 12.5, color: "#64748b" }}>Waiting for constituent turnover data...</div>
-            )}
+        <section className="hero">
+          <div>
+            <div className="kicker">THE MARKET, IN MOTION &nbsp;/&nbsp; 01</div>
+            <h1>
+              Capital always
+              <br />
+              leaves a <em>current.</em>
+            </h1>
+            <p>
+              Track the push and pull of money across major NSE India indices, sectors, and individual stocks.
+            </p>
+          </div>
+          <div className="date-control" title="Intraday live stream reflects today's session">
+            {["Today", "5 days", "1 month", "3 months"].map((tf) => (
+              <button
+                key={tf}
+                type="button"
+                className={timeframe === tf ? "active" : ""}
+                onClick={() => setTimeframe(tf)}
+              >
+                {tf}
+              </button>
+            ))}
           </div>
         </section>
 
-        {/* Main Follow the Money Block */}
-        <section className="card-panel">
-          <div className="panel-header">
-            <div>
-              <div className="eyebrow">MARKET → SECTORS → STOCK FLOW</div>
-              <h2 className="panel-title">Follow the money.</h2>
-              <p className="panel-desc">
-                Click a sector to filter its constituents. Hover a node to trace paths. Click any stock to inspect depth &amp; range.
-              </p>
-            </div>
-            <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              {selectedSector !== "ALL" && (
-                <button
-                  type="button"
-                  className="btn btn-filter"
-                  onClick={() => setSelectedSector("ALL")}
-                >
-                  Filter: {selectedSector} ✕
-                </button>
+        {/* Overview Strip */}
+        <section className="overview">
+          <article className="metric primary">
+            <div className="metric-label">{selectedIndex} · INDEX</div>
+            <div className="metric-main">
+              {snapshot?.index ? (
+                <>
+                  <span
+                    className={`metric-value mono ${
+                      snapshot.index.change >= 0 ? "pos-dark" : "neg-dark"
+                    }`}
+                  >
+                    {snapshot.index.price.toLocaleString("en-IN", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })}
+                  </span>
+                  <span
+                    className={`metric-delta mono ${
+                      snapshot.index.change >= 0 ? "pos-dark" : "neg-dark"
+                    }`}
+                  >
+                    {snapshot.index.change >= 0 ? "+" : ""}
+                    {snapshot.index.change.toFixed(2)} ({formatPct(snapshot.index.change_pct)})
+                  </span>
+                </>
+              ) : (
+                <span className="metric-value mono">—</span>
               )}
-              <button
-                type="button"
-                className="btn"
-                onClick={() => setIsPaused((p) => !p)}
+            </div>
+            <div className="metric-note">
+              {snapshot?.index
+                ? `Prev close ${snapshot.index.prev_close.toLocaleString("en-IN", {
+                    minimumFractionDigits: 2,
+                    maximumFractionDigits: 2,
+                  })}`
+                : `Waiting for ${selectedIndex} index quote`}
+            </div>
+          </article>
+
+          <article className="metric">
+            <div className="metric-label">{selectedIndex} · NET FLOW</div>
+            <div className="metric-main">
+              <span
+                className={`metric-value mono ${
+                  netFlow >= 0 ? "pos-light" : "neg-light"
+                }`}
               >
-                {isPaused ? "Resume motion" : "Pause motion"}
-              </button>
+                {formatCr(netFlow)}
+              </span>
+              <span className={`metric-delta ${netFlow >= 0 ? "pos-light" : "neg-light"}`}>
+                {buyCount} buy · {sellCount} sell
+              </span>
             </div>
-          </div>
-
-          {stocks.length === 0 ? (
-            <div className="empty-state">
-              {snapshot.error || "Waiting for initial Nifty 50 market snapshot from backend..."}
+            <div className="metric-note">
+              {totalCount} constituents tracked · {timeframe}
+              {timeframe !== "Today" ? " (live feed shows intraday session)" : ""}
             </div>
-          ) : (
-            <FlowCanvas
-              totalStocks={totalCount}
-              buyPressure={buyCount}
-              sellPressure={sellCount}
-              netFlowCr={netFlow}
-              topSectors={topSectors}
-              topStocks={filteredStocks.slice(0, 6)}
-              selectedSector={selectedSector}
-              isPaused={isPaused}
-              onSelectSector={setSelectedSector}
-              onSelectStock={setDrawerSymbol}
-            />
-          )}
+          </article>
 
-          <div className="controls-bar">
-            <div className="controls-left">
+          <article className="metric">
+            <div className="metric-label">BUY / SELL BALANCE</div>
+            <div className="metric-main">
+              <span className="metric-value mono">{buyPct}%</span>
+              <span className={`metric-delta ${Number(buyPct) >= 50 ? "" : "neg"}`}>
+                Buy side
+              </span>
+            </div>
+            <div className="metric-note">
+              {positiveSectorsCount} of {allSectors.length} sectors with positive net flow
+            </div>
+          </article>
+
+          <article className="metric">
+            <div className="metric-label">MOST ACTIVE SECTOR</div>
+            <div className="metric-main">
+              <span className="metric-value">
+                {mostActiveSector ? mostActiveSector.name : "—"}
+              </span>
+              <span
+                className={`metric-delta mono ${
+                  (mostActiveSector?.net_flow_cr ?? 0) >= 0 ? "" : "neg"
+                }`}
+              >
+                {mostActiveSector ? formatCr(mostActiveSector.net_flow_cr) : ""}
+              </span>
+            </div>
+            <div className="metric-note">
+              {mostActiveSector
+                ? `${mostActiveSector.stock_count} stocks · ${formatPct(mostActiveSector.avg_change_pct)} avg`
+                : "Waiting for sector snapshot"}
+            </div>
+          </article>
+        </section>
+
+        {!snapshot || stocks.length === 0 ? (
+          <section className="box empty-state">
+            {snapshot?.error || `Connecting to live ${selectedIndex} stream (${WS_URL})...`}
+          </section>
+        ) : (
+          <>
+            {activeNav === "flows" && (
+              <>
+                <FlowField
+                  selectedIndex={selectedIndex}
+                  availableIndices={availableIndices}
+                  marketStatus={snapshot.market_status}
+                  totalStocks={totalCount}
+                  buyPressure={buyCount}
+                  sellPressure={sellCount}
+                  netFlowCr={netFlow}
+                  sectors={allSectors}
+                  stocks={filteredStocks}
+                  allStocks={stocks}
+                  selectedSector={selectedSector}
+                  onSelectIndex={handleSelectIndex}
+                  onSelectSector={setSelectedSector}
+                  onSelectStock={setDrawerSymbol}
+                />
+
+                <div className="below">
+                  {/* Sector Temperature Heatmap */}
+                  <section className="box">
+                    <div className="box-head">
+                      <h2>Sector temperature</h2>
+                      <span>Daily change · tap a tile to filter</span>
+                    </div>
+                    <div className="heatmap">
+                      {allSectors.slice(0, 8).map((sec) => {
+                        const isNeg = sec.avg_change_pct < 0;
+                        const isStrongPos = sec.avg_change_pct >= 1;
+                        const isChosen = selectedSector === sec.name;
+                        return (
+                          <button
+                            key={sec.name}
+                            type="button"
+                            className={`heat ${isNeg ? "neg" : isStrongPos ? "strong-pos" : ""} ${isChosen ? "chosen" : ""}`}
+                            onClick={() =>
+                              setSelectedSector(isChosen ? "ALL" : sec.name)
+                            }
+                          >
+                            <strong>{sec.name}</strong>
+                            <span>
+                              {formatPct(sec.avg_change_pct)} · {formatCr(sec.net_flow_cr).replace(" Cr", "")}
+                            </span>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+
+                  {/* Where the Current is Strongest */}
+                  <section className="box">
+                    <div className="box-head">
+                      <h2>Where the current is strongest</h2>
+                      <span>Ranked by net flow</span>
+                    </div>
+                    <div className="leaders">
+                      {topLeaders.map((st, idx) => {
+                        const isIn = st.est_flow_cr >= 0;
+                        return (
+                          <button
+                            key={st.symbol}
+                            type="button"
+                            className="leader"
+                            onClick={() => setDrawerSymbol(st.symbol)}
+                          >
+                            <span className="rank">0{idx + 1}</span>
+                            <div>
+                              <div className="leader-name">
+                                {st.symbol} ·{" "}
+                                <span className="mono" style={{ fontWeight: 500 }}>
+                                  {formatPrice(st.price)}
+                                </span>
+                              </div>
+                              <div className="leader-sub">
+                                {st.sector} · {formatPct(st.change_pct)} today
+                              </div>
+                            </div>
+                            <div className={`leader-val ${isIn ? "inflow" : "outflow"}`}>
+                              {formatCr(st.est_flow_cr)}
+                            </div>
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </section>
+                </div>
+              </>
+            )}
+
+            {activeNav === "sectors" && (
+              <section className="box">
+                <div className="box-head">
+                  <h2>All {selectedIndex} sectors</h2>
+                  <span>Tap a sector to inspect its constituents below</span>
+                </div>
+                <div className="heatmap" style={{ gridTemplateColumns: "repeat(auto-fill, minmax(170px, 1fr))" }}>
+                  {allSectors.map((sec) => {
+                    const isNeg = sec.avg_change_pct < 0;
+                    const isChosen = selectedSector === sec.name;
+                    return (
+                      <button
+                        key={sec.name}
+                        type="button"
+                        className={`heat ${isNeg ? "neg" : ""} ${isChosen ? "chosen" : ""}`}
+                        onClick={() => setSelectedSector(isChosen ? "ALL" : sec.name)}
+                      >
+                        <strong>
+                          {sec.name} ({sec.stock_count})
+                        </strong>
+                        <span>
+                          {formatPct(sec.avg_change_pct)} · {formatCr(sec.net_flow_cr)}
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              </section>
+            )}
+
+            {activeNav === "institutional" && (
+              <section className="box">
+                <div className="box-head">
+                  <h2>Institutional Pulse (NSE EOD)</h2>
+                  <span>{institutional?.updated_at_ist || "Provisional EOD & proxy"}</span>
+                </div>
+                {institutional?.fii_dii_cash?.length ? (
+                  <div className="constituents-grid" style={{ marginTop: 0 }}>
+                    {institutional.fii_dii_cash.map((row, idx) => {
+                      const net = Number(row.netValue ?? 0);
+                      return (
+                        <div key={idx} className="const-card">
+                          <div className="const-top">
+                            <span className="const-sym">{row.category || "Category"}</span>
+                            <span className={`const-price ${net >= 0 ? "inflow" : "outflow"}`}>
+                              {formatCr(net)}
+                            </span>
+                          </div>
+                          <div className="const-mid">{row.date || "Latest NSE EOD"}</div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <p style={{ color: "var(--soft)", fontSize: 12, margin: 0 }}>
+                    NSE FII/DII EOD feed is currently unavailable from this network. Below are the top constituents by live traded turnover as an intraday institutional proxy:
+                  </p>
+                )}
+              </section>
+            )}
+
+            {/* Search & Filters */}
+            <div className="searchline">
               <input
-                type="text"
-                className="input"
+                className="search"
                 value={searchQuery}
                 onChange={(e) => setSearchQuery(e.target.value)}
-                placeholder="Search Nifty stocks (e.g. HDFCBANK, TCS)..."
+                placeholder="Search index constituents…"
+                aria-label="Search index constituents"
               />
               <select
-                className="select"
+                className="select-pill"
                 value={selectedSector}
                 onChange={(e) => setSelectedSector(e.target.value)}
+                aria-label="Filter by sector"
               >
                 <option value="ALL">All sectors</option>
                 {allSectors.map((sec) => (
@@ -316,75 +561,77 @@ export default function App() {
                 ))}
               </select>
               <select
-                className="select"
+                className="select-pill"
                 value={sortMode}
                 onChange={(e) => setSortMode(e.target.value as SortMode)}
+                aria-label="Sort constituents"
               >
-                <option value="abs_flow">Strongest money flow</option>
-                <option value="inflow">Highest inflow (₹ Cr)</option>
-                <option value="outflow">Highest outflow (₹ Cr)</option>
+                <option value="abs_flow">Strongest flow</option>
+                <option value="inflow">Highest inflow</option>
+                <option value="outflow">Highest outflow</option>
                 <option value="change_pct">Top % gainers</option>
                 <option value="value">Most active (₹ Cr)</option>
               </select>
+              <span className="search-count">
+                {filteredStocks.length} of {stocks.length} constituents in view
+              </span>
             </div>
-            <div className="mono" style={{ fontSize: 12, color: "#64748b" }}>
-              Showing {filteredStocks.length} of {stocks.length} stocks
-            </div>
-          </div>
-        </section>
 
-        {/* Constituent Stock Cards Grid */}
-        <section>
-          <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", marginBottom: 12 }}>
-            <h3 style={{ margin: 0, fontSize: 14, fontWeight: 700 }}>Constituent Order-Flow Cards</h3>
-            <span style={{ fontSize: 12, color: "#64748b" }}>Click any card to inspect range &amp; INDmoney MCP depth</span>
-          </div>
-          <div className="stock-grid">
-            {filteredStocks.map((st) => {
-              const isIn = st.direction === "INFLOW";
-              return (
-                <button
-                  key={st.symbol}
-                  type="button"
-                  className="stock-card"
-                  onClick={() => setDrawerSymbol(st.symbol)}
-                >
-                  <div className="node-row">
-                    <div>
-                      <div style={{ fontWeight: 700, fontSize: 14, color: "#0f172a" }}>{st.symbol}</div>
-                      <div style={{ fontSize: 11.5, color: "#64748b" }}>{st.sector}</div>
+            {/* Constituents Cards with Current Price */}
+            <section className="constituents-grid">
+              {filteredStocks.map((st) => {
+                const isIn = st.direction === "INFLOW";
+                return (
+                  <button
+                    key={st.symbol}
+                    type="button"
+                    className="const-card"
+                    onClick={() => setDrawerSymbol(st.symbol)}
+                  >
+                    <div className="const-top">
+                      <span className="const-sym">{st.symbol}</span>
+                      <span className="const-price">{formatPrice(st.price)}</span>
                     </div>
-                    <div style={{ textAlign: "right" }}>
-                      <div className="mono" style={{ fontWeight: 700, fontSize: 13.5, color: "#0f172a" }}>
-                        {formatPrice(st.price)}
-                      </div>
-                      <div className={`mono ${st.change_pct >= 0 ? "inflow-text" : "outflow-text"}`} style={{ fontSize: 12, fontWeight: 600 }}>
+                    <div className="const-mid">
+                      <span>{st.sector}</span>
+                      <span className={`mono ${st.change_pct >= 0 ? "inflow" : "outflow"}`}>
                         {formatPct(st.change_pct)}
-                      </div>
+                      </span>
                     </div>
-                  </div>
-                  <div className="node-row mono" style={{ marginTop: 10, fontSize: 11 }}>
-                    <span className={`badge ${isIn ? "inflow" : "outflow"}`}>{formatCr(st.est_flow_cr)}</span>
-                    <span style={{ color: "#64748b" }}>Val {formatCr(st.traded_value_cr, false)}</span>
-                  </div>
-                  <div className="pressure-track">
-                    <div
-                      className={`pressure-fill ${isIn ? "inflow" : "outflow"}`}
-                      style={{ width: `${st.pressure_pct}%` }}
-                    />
-                  </div>
-                </button>
-              );
-            })}
-          </div>
-        </section>
+                    <div className="const-bot">
+                      <span className={isIn ? "inflow" : "outflow"}>
+                        {formatCr(st.est_flow_cr)}
+                      </span>
+                      <span style={{ color: "var(--soft)" }}>
+                        Val {formatCr(st.traded_value_cr, false)}
+                      </span>
+                    </div>
+                    <div className="bar" style={{ marginTop: 7 }}>
+                      <i
+                        style={{
+                          width: `${st.pressure_pct}%`,
+                          background: isIn ? "var(--green)" : "var(--red)",
+                        }}
+                      />
+                    </div>
+                  </button>
+                );
+              })}
+            </section>
+          </>
+        )}
+
+        <div className="disclaimer">
+          Live quotes via {snapshot?.source || "backend stream"} · click any stock to inspect range and flow metrics
+        </div>
       </main>
 
       <StockDrawer
         stock={drawerStock}
-        apiBase={API_BASE}
+        isWatched={drawerStock ? watchlist.includes(drawerStock.symbol) : false}
+        onToggleWatch={toggleWatch}
         onClose={() => setDrawerSymbol(null)}
       />
-    </>
+    </div>
   );
 }
