@@ -53,8 +53,12 @@ def compute_stock_flow(raw: Dict[str, Any], sector_map: Optional[Dict[str, str]]
 
     span = max(day_high - day_low, 0.01)
     mfm = ((price - day_low) - (day_high - price)) / span
-    est_flow_cr = traded_value_cr * mfm
-    pressure_pct = min(100, max(8, round(abs(mfm) * 100)))
+    if raw.get("est_flow_cr_override") is not None:
+        est_flow_cr = float(raw["est_flow_cr_override"])
+        pressure_pct = int(raw.get("pressure_pct_override") or min(100, max(8, round(abs(mfm) * 100))))
+    else:
+        est_flow_cr = traded_value_cr * mfm
+        pressure_pct = min(100, max(8, round(abs(mfm) * 100)))
 
     return {
         "symbol": symbol,

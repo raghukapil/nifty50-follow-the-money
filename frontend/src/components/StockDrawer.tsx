@@ -4,17 +4,10 @@ import { formatCr, formatPct, formatPrice } from "../utils/format";
 
 interface StockDrawerProps {
   stock: StockFlow | null;
-  isWatched: boolean;
-  onToggleWatch: (symbol: string) => void;
   onClose: () => void;
 }
 
-export default function StockDrawer({
-  stock,
-  isWatched,
-  onToggleWatch,
-  onClose,
-}: StockDrawerProps) {
+export default function StockDrawer({ stock, onClose }: StockDrawerProps) {
   if (!stock) return null;
 
   const span = Math.max(stock.day_high - stock.day_low, 0.01);
@@ -28,98 +21,87 @@ export default function StockDrawer({
         <div className="drawer-header">
           <div>
             <div style={{ display: "flex", alignItems: "center", gap: 8 }}>
-              <h3 style={{ margin: 0, fontSize: 19 }}>{stock.symbol}</h3>
+              <h3 style={{ margin: 0, fontSize: 20 }}>{stock.symbol}</h3>
               <span
-                className="mono"
                 style={{
-                  fontSize: 10,
-                  padding: "2px 7px",
-                  borderRadius: 4,
-                  background: "var(--paper)",
+                  fontSize: 11,
+                  padding: "2px 9px",
+                  borderRadius: 999,
+                  background: "var(--bg2)",
                   border: "1px solid var(--line)",
+                  color: "var(--mute)",
                 }}
               >
                 {stock.sector}
               </span>
             </div>
-            <div style={{ fontSize: 11.5, color: "var(--soft)", marginTop: 3 }}>{stock.name}</div>
+            <div style={{ fontSize: 12.5, color: "var(--mute)", marginTop: 3 }}>{stock.name}</div>
           </div>
-          <div style={{ display: "flex", gap: 6 }}>
-            <button
-              type="button"
-              className="pill-btn"
-              onClick={() => onToggleWatch(stock.symbol)}
-            >
-              {isWatched ? "★ Watching" : "+ Watch"}
-            </button>
-            <button type="button" className="pill-btn" onClick={onClose}>
-              ✕
-            </button>
-          </div>
+          <button type="button" className="ghost" style={{ padding: "5px 12px" }} onClick={onClose}>
+            ✕
+          </button>
         </div>
 
         <div className="drawer-body">
           <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10 }}>
             <div className="drawer-card">
-              <div style={{ fontSize: 10, color: "var(--soft)" }}>CURRENT PRICE</div>
-              <div className="mono" style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}>
+              <div style={{ fontSize: 12, color: "var(--mute)" }}>Current price</div>
+              <div style={{ fontSize: 22, fontWeight: 800, marginTop: 4 }}>
                 {formatPrice(stock.price)}
               </div>
               <div
-                className={`mono ${stock.change_pct >= 0 ? "inflow" : "outflow"}`}
-                style={{ fontSize: 11, fontWeight: 600, marginTop: 3 }}
+                className={stock.change_pct >= 0 ? "up" : "dn"}
+                style={{ fontSize: 12, fontWeight: 600, marginTop: 3 }}
               >
                 {formatPct(stock.change_pct)} vs {formatPrice(stock.prev_close)}
               </div>
             </div>
 
             <div className="drawer-card">
-              <div style={{ fontSize: 10, color: "var(--soft)" }}>EST. MONEY FLOW</div>
+              <div style={{ fontSize: 12, color: "var(--mute)" }}>Est. net flow</div>
               <div
-                className={`mono ${isIn ? "inflow" : "outflow"}`}
-                style={{ fontSize: 20, fontWeight: 700, marginTop: 4 }}
+                className={isIn ? "up" : "dn"}
+                style={{ fontSize: 22, fontWeight: 800, marginTop: 4 }}
               >
                 {formatCr(stock.est_flow_cr)}
               </div>
-              <div className="mono" style={{ fontSize: 11, color: "var(--soft)", marginTop: 3 }}>
+              <div style={{ fontSize: 12, color: "var(--mute)", marginTop: 3 }}>
                 Turnover {formatCr(stock.traded_value_cr, false)}
               </div>
             </div>
           </div>
 
           <div className="drawer-card">
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11, color: "var(--soft)", marginBottom: 6 }}>
-              <span>Day Low: <strong className="mono" style={{ color: "var(--ink)" }}>{formatPrice(stock.day_low)}</strong></span>
-              <span>Day High: <strong className="mono" style={{ color: "var(--ink)" }}>{formatPrice(stock.day_high)}</strong></span>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 12, color: "var(--mute)", marginBottom: 8 }}>
+              <span>Day low: <strong style={{ color: "var(--ink)" }}>{formatPrice(stock.day_low)}</strong></span>
+              <span>Day high: <strong style={{ color: "var(--ink)" }}>{formatPrice(stock.day_high)}</strong></span>
             </div>
-            <div className="bar" style={{ height: 6 }}>
+            <div className="track">
               <i
-                style={{
-                  width: `${posPct}%`,
-                  background: isIn ? "var(--green)" : "var(--red)",
-                }}
+                className={isIn ? "" : "neg"}
+                style={{ width: `${posPct}%` }}
               />
             </div>
-            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 10, color: "var(--soft)", marginTop: 7 }}>
-              <span>52W Low: <span className="mono">{formatPrice(stock.w52_low)}</span></span>
-              <span>52W High: <span className="mono">{formatPrice(stock.w52_high)}</span></span>
+            <div style={{ display: "flex", justifyContent: "space-between", fontSize: 11.5, color: "var(--mute)", marginTop: 8 }}>
+              <span>52W low: {formatPrice(stock.w52_low)}</span>
+              <span>52W high: {formatPrice(stock.w52_high)}</span>
             </div>
           </div>
 
           <div className="drawer-card">
-            <div style={{ fontSize: 11, fontWeight: 700, marginBottom: 10 }}>
+            <div style={{ fontSize: 13, fontWeight: 700, marginBottom: 10 }}>
               Session Volume &amp; Flow Intensity
             </div>
-            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, fontSize: 11 }}>
+            <div style={{ display: "grid", gridTemplateColumns: "1fr 1fr", gap: 10, fontSize: 13 }}>
               <div>
-                <div style={{ color: "var(--soft)" }}>Volume</div>
-                <div className="mono" style={{ fontWeight: 700, marginTop: 2 }}>
+                <div style={{ color: "var(--mute)", fontSize: 12 }}>Volume</div>
+                <div style={{ fontWeight: 700, marginTop: 2 }}>
                   {stock.volume.toLocaleString("en-IN")}
                 </div>
               </div>
               <div>
-                <div style={{ color: "var(--soft)" }}>Pressure</div>
-                <div className={`mono ${isIn ? "inflow" : "outflow"}`} style={{ fontWeight: 700, marginTop: 2 }}>
+                <div style={{ color: "var(--mute)", fontSize: 12 }}>Pressure</div>
+                <div className={isIn ? "up" : "dn"} style={{ fontWeight: 700, marginTop: 2 }}>
                   {stock.pressure_pct}% {stock.direction}
                 </div>
               </div>
