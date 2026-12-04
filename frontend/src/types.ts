@@ -25,11 +25,27 @@ export interface SectorFlow {
   direction: "INFLOW" | "OUTFLOW";
 }
 
+export type IndexKey = string;
+
+export interface IndexMeta {
+  key: IndexKey;
+  label: string;
+}
+
+export interface IndexQuote {
+  symbol: string;
+  price: number;
+  prev_close: number;
+  change: number;
+  change_pct: number;
+}
+
 export interface FlowSnapshot {
   market_status: string;
   source?: string;
   updated_at_ist?: string;
   error?: string;
+  index?: IndexQuote | null;
   breadth: {
     total?: number;
     buy_pressure?: number;
@@ -39,6 +55,8 @@ export interface FlowSnapshot {
   top_sectors: SectorFlow[];
   all_sectors?: SectorFlow[];
   stocks: StockFlow[];
+  available_indices?: IndexMeta[];
+  indices?: Record<string, FlowSnapshot>;
 }
 
 export interface InstitutionalSummary {
@@ -52,5 +70,4 @@ export interface InstitutionalSummary {
   bulk_deals: Array<Record<string, unknown>>;
   block_deals: Array<Record<string, unknown>>;
   updated_at_ist: string | null;
-  most_active_proxy?: unknown;
 }
