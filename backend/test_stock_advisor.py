@@ -1,0 +1,445 @@
+"""Unit tests for institutional stock advisor, parsers, and API contracts."""
+
+from nse_client import NSEClient
+from stock_advisor import build_stock_analysis, detect_sector_mode
+from yahoo_client import YahooFinanceClient
+
+
+def _base_stock(symbol: str = "TCS", sector: str = "IT", price: float = 4000.0, mfm: float = 0.45):
+    return {
+        "symbol": symbol,
+        "name": symbol,
+        "sector": sector,
+        "price": price,
+        "prev_close": price * 0.99,
+        "day_low": price * 0.985,
+        "day_high": price * 1.01,
+        "w52_low": price * 0.78,
+        "w52_high": price * 1.08,
+        "change_pct": 1.0,
+        "volume": 2500000,
+        "traded_value_cr": 1000.0,
+        "mfm": mfm,
+        "est_flow_cr": round(1000.0 * mfm, 2),
+        "pressure_pct": 45,
+        "direction": "INFLOW" if mfm >= 0 else "OUTFLOW",
+    }
+
+
+def _base_tech(
+    ma_alignment: str = "BULLISH_STACK",
+    cross_state: str = "GOLDEN_CROSS",
+    dist_200: float = 5.0,
+    slope_200: float = 0.4,
+    rsi14: float = 58.0,
+    rvol: float = 1.4,
+    cmf20: float = 0.12,
+    rr: float = 2.4,
+    dd_52w: float = -7.0,
+    rs_60d: float = 4.2,
+):
+    return {
+        "atr14": 60.0,
+        "atr_pct": 1.5,
+        "rsi14": rsi14,
+        "rsi_divergence": "NONE",
+        "rvol": rvol,
+        "avg_vol_20": 1800000,
+        "up_down_vol_20": 1.45,
+        "cmf20": cmf20,
+        "ma20": 3950.0,
+        "ma50": 3880.0,
+        "ma200": 3800.0,
+        "ma_alignment": ma_alignment,
+        "slope_200_pct": slope_200,
+        "ma_spread_pct": 2.1,
+        "cross_state": cross_state,
+        "sessions_since_cross": 18,
+        "dist_200_pct": dist_200,
+        "rs_60d": rs_60d,
+        "rs_20d": 1.8,
+        "drawdown_52w_pct": dd_52w,
+        "range_pos_52w_pct": 72.0,
+        "risk_reward": rr,
+    }
+
+
+def _strong_fundamentals(price: float = 4000.0):
+    return {
+        "trailing_pe": 22.0,
+        "forward_pe": 19.5,
+        "peg_ratio": 1.05,
+        "price_to_book": 6.2,
+        "ev_to_ebitda": 10.2,
+        "fcf_yield_pct": 4.2,
+        "dividend_yield_pct": 1.8,
+        "payout_ratio_pct": 55.0,
+        "beta": 0.85,
+        "target_mean_price": round(price * 1.22, 2),
+        "target_low_price": round(price * 1.05, 2),
+        "target_high_price": round(price * 1.35, 2),
+        "roe_pct": 32.0,
+        "roa_pct": 20.0,
+        "roce_pct": 28.0,
+        "opm_pct": 24.5,
+        "opm_delta_bps": 40.0,
+        "cfo_to_pat": 1.05,
+        "cfo_to_pat_3y": 1.02,
+        "rev_growth_pct": 12.5,
+        "rev_cagr_3y_pct": 11.2,
+        "fwd_eps_growth_pct": 16.5,
+        "eps_cagr_3y_pct": 15.0,
+        "eps_revision_90d_pct": 3.2,
+        "latest_eps_surprise_pct": 4.1,
+        "net_debt_to_ebitda": -0.6,
+        "icr": 25.0,
+        "share_count_cagr_pct": -0.5,
+        "institution_pct": 26.0,
+        "next_earnings_date": "2027-01-14",
+        "days_to_earnings": 40,
+    }
+
+
+def _moderate_fundamentals(price: float = 1500.0):
+    return {
+        "trailing_pe": 27.0,
+        "forward_pe": 25.5,
+        "peg_ratio": 1.45,
+        "price_to_book": 4.2,
+        "ev_to_ebitda": 13.0,
+        "fcf_yield_pct": 2.4,
+        "dividend_yield_pct": 1.2,
+        "payout_ratio_pct": 15.0,
+        "beta": 1.0,
+        "target_mean_price": round(price * 1.08, 2),
+        "target_low_price": round(price * 0.92, 2),
+        "target_high_price": round(price * 1.22, 2),
+        "roe_pct": 16.0,
+        "roa_pct": 11.0,
+        "roce_pct": 15.5,
+        "opm_pct": 18.0,
+        "opm_delta_bps": -80.0,
+        "cfo_to_pat": 0.78,
+        "cfo_to_pat_3y": 0.80,
+        "rev_growth_pct": 8.0,
+        "rev_cagr_3y_pct": 9.0,
+        "fwd_eps_growth_pct": 11.0,
+        "eps_cagr_3y_pct": 10.5,
+        "eps_revision_90d_pct": 0.5,
+        "latest_eps_surprise_pct": 1.0,
+        "net_debt_to_ebitda": 1.8,
+        "icr": 3.5,
+        "share_count_cagr_pct": 0.0,
+        "institution_pct": 22.0,
+    }
+
+
+def test_invest_verdict():
+    res = build_stock_analysis(
+        symbol="TCS",
+        stock_snapshot=_base_stock("TCS", "IT", 4000.0, mfm=0.5),
+        technical_summary=_base_tech(),
+        support_zones=[{"label": "S1", "low": 3880.0, "high": 3940.0, "strength": 3}],
+        resistance_zones=[{"label": "R1", "low": 4180.0, "high": 4240.0, "strength": 2}],
+        fundamentals=_strong_fundamentals(4000.0),
+        nse_info={"delivery_pct": 58.0, "pledge_pct": 0.0, "governance_alerts": []},
+        sector_snapshot={"name": "IT", "net_flow_cr": 450.0, "direction": "INFLOW"},
+        participant_oi_summary={"fii_fut_long_pct": 52.0},
+    )
+    assert res["verdict"] == "INVEST"
+    assert res["sector_mode"] == "NON_FINANCIAL"
+    assert res["scores"]["fundamental"] >= 70
+    assert res["scores"]["technical"] >= 68
+    assert res["valuation_summary"]["upside_pct"] >= 15.0
+    assert res["override_alert"] is None
+    assert isinstance(res["playbook"]["target_r1"], float)
+    assert isinstance(res["playbook"]["target_fair_value"], float)
+    assert isinstance(res["playbook"]["risk_reward"], float)
+    assert set(res["tabs"].keys()) == {
+        "valuation",
+        "growth_quality",
+        "balance_sheet",
+        "flow_technicals",
+        "red_flags_catalysts",
+    }
+
+
+def test_hold_and_average_verdict():
+    # Moderate fundamentals + dip to S1 -> 4/4 gates pass -> HOLD & AVERAGE
+    res = build_stock_analysis(
+        symbol="INFY",
+        stock_snapshot=_base_stock("INFY", "IT", 1500.0, mfm=0.12),
+        technical_summary=_base_tech(
+            ma_alignment="PULLBACK_UPTREND",
+            dist_200=1.2,
+            rsi14=38.0,
+            rvol=0.95,
+            cmf20=0.01,
+            rr=1.9,
+            rs_60d=-1.0,
+        ),
+        support_zones=[
+            {"label": "S1", "low": 1480.0, "high": 1515.0, "strength": 3},
+            {"label": "S2", "low": 1410.0, "high": 1440.0, "strength": 2},
+        ],
+        resistance_zones=[{"label": "R1", "low": 1610.0, "high": 1640.0, "strength": 2}],
+        fundamentals=_moderate_fundamentals(1500.0),
+        nse_info={"delivery_pct": 44.0, "pledge_pct": 0.0, "governance_alerts": []},
+    )
+    assert res["verdict"] == "HOLD & AVERAGE", f"Got {res['verdict']} ({res['scores']})"
+    assert res["playbook"]["averaging"]["eligible"] is True
+    assert res["playbook"]["averaging"]["passed_count"] == 4
+
+
+def test_dip_below_200dma_is_accumulate_not_sell():
+    # Quality 3-5Y compounder down -10% below 200-DMA with Death Cross & atr_pct 3.8% -> NOT SELL, NOT HIGH risk
+    tech = _base_tech(
+        ma_alignment="BEARISH_STACK",
+        cross_state="DEATH_CROSS",
+        dist_200=-10.0,
+        slope_200=-0.1,
+        rsi14=36.0,
+        rvol=1.1,
+        cmf20=-0.04,
+        rr=2.2,
+        dd_52w=-16.0,
+        rs_60d=-4.0,
+    )
+    tech["atr_pct"] = 3.8
+    res = build_stock_analysis(
+        symbol="ASIANPAINT",
+        stock_snapshot=_base_stock("ASIANPAINT", "CONSUMER", 2500.0, mfm=0.1),
+        technical_summary=tech,
+        support_zones=[{"label": "S1", "low": 2460.0, "high": 2520.0, "strength": 3}],
+        resistance_zones=[{"label": "R1", "low": 2780.0, "high": 2840.0, "strength": 2}],
+        fundamentals=_moderate_fundamentals(2500.0),
+        nse_info={"delivery_pct": 55.0, "pledge_pct": 0.0, "governance_alerts": []},
+    )
+    assert res["verdict"] in ("HOLD & AVERAGE", "INVEST"), f"Got {res['verdict']}"
+    assert res["valuation_summary"]["risk_rating"] != "HIGH"
+    assert res["override_alert"] is None
+
+
+def test_hold_wait_for_s1_verdict():
+    # Fundamentals intact & no falling knife, but extended above S1 / 200D
+    res = build_stock_analysis(
+        symbol="WIPRO",
+        stock_snapshot=_base_stock("WIPRO", "IT", 600.0, mfm=0.05),
+        technical_summary=_base_tech(
+            ma_alignment="MIXED",
+            dist_200=8.0,
+            rsi14=52.0,
+            rvol=0.9,
+            cmf20=0.02,
+            rr=1.4,
+            dd_52w=-3.0,
+            rs_60d=-0.5,
+        ),
+        support_zones=[{"label": "S1", "low": 540.0, "high": 555.0, "strength": 3}],
+        resistance_zones=[{"label": "R1", "low": 635.0, "high": 650.0, "strength": 2}],
+        fundamentals=_moderate_fundamentals(600.0),
+        nse_info={"delivery_pct": 42.0, "pledge_pct": 0.0, "governance_alerts": []},
+    )
+    assert res["verdict"] == "HOLD — WAIT FOR S1", f"Got {res['verdict']} ({res['scores']})"
+    assert res["playbook"]["averaging"]["eligible"] is False
+
+
+def test_missing_fundamentals_and_hold_do_not_add():
+    # Missing external fundamentals must NOT default to SELL; yields 50-70 baseline and provisional HOLD & AVERAGE at S1
+    res = build_stock_analysis(
+        symbol="LT",
+        stock_snapshot=_base_stock("LT", "INFRA", 3500.0, mfm=0.05),
+        technical_summary=_base_tech(
+            ma_alignment="PULLBACK_UPTREND",
+            dist_200=1.0,
+            rsi14=41.0,
+            rvol=0.9,
+            cmf20=-0.02,
+            rr=1.5,
+            rs_60d=-1.0,
+        ),
+        support_zones=[{"label": "S1", "low": 3460.0, "high": 3520.0, "strength": 2}],
+        resistance_zones=[],
+        fundamentals=None,
+        nse_info={},
+    )
+    assert res["scores"]["fundamental"] is None
+    assert res["scores"]["fundamental_coverage_pct"] == 0
+    assert 50 <= res["scores"]["potential"] <= 70
+    assert res["verdict"] == "HOLD & AVERAGE"
+    assert res["playbook"]["target_fair_value"] is None
+    assert all(row["value"] == "—" for row in res["tabs"]["valuation"][:3])
+
+    # Near-term EPS downgrade (>5%) or elevated pledge (14%) blocks Gate 1 -> HOLD — DO NOT ADD (without SELL)
+    mod = _moderate_fundamentals(3500.0)
+    mod["eps_revision_90d_pct"] = -6.5
+    res_blocked = build_stock_analysis(
+        symbol="LT",
+        stock_snapshot=_base_stock("LT", "INFRA", 3500.0, mfm=0.05),
+        technical_summary=_base_tech(dist_200=1.0, rsi14=41.0, cmf20=-0.02, rr=1.5),
+        support_zones=[{"label": "S1", "low": 3460.0, "high": 3520.0, "strength": 2}],
+        resistance_zones=[],
+        fundamentals=mod,
+        nse_info={"pledge_pct": 14.0, "governance_alerts": []},
+    )
+    assert res_blocked["verdict"] == "HOLD — DO NOT ADD"
+    assert res_blocked["playbook"]["averaging"]["eligible"] is False
+
+
+def test_sell_exit_override_and_breakdown():
+    # Governance alert + >20% pledge + severe structural collapse triggers SELL / EXIT
+    fund = _strong_fundamentals(1200.0)
+    res = build_stock_analysis(
+        symbol="SUNPHARMA",
+        stock_snapshot=_base_stock("SUNPHARMA", "PHARMA", 1200.0, mfm=-0.4),
+        technical_summary=_base_tech(
+            ma_alignment="BEARISH_STACK",
+            cross_state="DEATH_CROSS",
+            dist_200=-22.0,
+            slope_200=-1.5,
+            rsi14=24.0,
+            cmf20=-0.18,
+            rr=0.8,
+            rs_60d=-14.0,
+        ),
+        support_zones=[{"label": "S1", "low": 1100.0, "high": 1130.0, "strength": 2}],
+        resistance_zones=[],
+        fundamentals=fund,
+        nse_info={
+            "pledge_pct": 24.0,
+            "governance_alerts": [
+                {"date": "2026-12-01", "subject": "USFDA Import Alert at plant", "keyword": "import alert", "severity": "HIGH"}
+            ],
+        },
+    )
+    assert res["verdict"] == "SELL / EXIT"
+    assert res["override_alert"] is not None
+    assert res["red_flag_count"] >= 2
+    assert res["valuation_summary"]["risk_rating"] == "HIGH"
+    assert res["playbook"]["averaging"]["eligible"] is False
+
+
+def test_bank_financials_sector_mode():
+    assert detect_sector_mode("BANK") == "BANK_FINANCIALS"
+    assert detect_sector_mode("FINANCIALS") == "BANK_FINANCIALS"
+    assert detect_sector_mode("IT") == "NON_FINANCIAL"
+
+    bank_fund = {
+        "trailing_pe": 18.0,
+        "forward_pe": 16.0,
+        "price_to_book": 2.1,
+        "dividend_yield_pct": 1.1,
+        "payout_ratio_pct": 18.0,
+        "beta": 0.92,
+        "roe_pct": 17.5,
+        "roa_pct": 2.2,
+        "rev_growth_pct": 14.0,
+        "fwd_eps_growth_pct": 15.0,
+        "eps_revision_90d_pct": 2.4,
+    }
+    res = build_stock_analysis(
+        symbol="ICICIBANK",
+        stock_snapshot=_base_stock("ICICIBANK", "BANK", 1280.0, mfm=0.4),
+        technical_summary=_base_tech(),
+        support_zones=[{"label": "S1", "low": 1240.0, "high": 1265.0, "strength": 3}],
+        resistance_zones=[{"label": "R1", "low": 1340.0, "high": 1370.0, "strength": 2}],
+        fundamentals=bank_fund,
+        nse_info={"delivery_pct": 54.0, "pledge_pct": 0.0, "governance_alerts": []},
+    )
+    assert res["sector_mode"] == "BANK_FINANCIALS"
+    val_keys = {r["key"]: r for r in res["tabs"]["valuation"]}
+    assert val_keys["pb"]["label"] == "P/B vs Justified P/B"
+    assert "Lender Mode" in val_keys["ev_ebitda"]["value"]
+    assert res["valuation_summary"]["fair_value"] is not None
+
+
+def test_yahoo_and_nse_parsers():
+    yf_parsed = YahooFinanceClient._parse_quote_summary({
+        "quoteSummary": {
+            "result": [{
+                "summaryDetail": {"trailingPE": {"raw": 24.5}, "forwardPE": {"raw": 21.0}, "marketCap": {"raw": 1000000}, "dividendYield": {"raw": 0.015}, "beta": {"raw": 0.9}},
+                "defaultKeyStatistics": {"pegRatio": {"raw": 1.1}, "priceToBook": {"raw": 4.2}, "enterpriseToEbitda": {"raw": 12.0}},
+                "financialData": {"returnOnEquity": {"raw": 0.22}, "returnOnAssets": {"raw": 0.14}, "freeCashflow": {"raw": 40000}, "operatingCashflow": {"raw": 60000}, "totalDebt": {"raw": 50000}, "totalCash": {"raw": 80000}, "ebitda": {"raw": 100000}, "targetMeanPrice": {"raw": 1500.0}},
+                "incomeStatementHistory": {"incomeStatementHistory": [{"netIncome": {"raw": 50000}, "ebit": {"raw": 65000}, "interestExpense": {"raw": -5000}, "totalRevenue": {"raw": 300000}, "operatingIncome": {"raw": 65000}}]},
+                "balanceSheetHistory": {"balanceSheetStatements": [{"totalAssets": {"raw": 400000}, "totalCurrentLiabilities": {"raw": 100000}}]},
+                "earningsTrend": {"trend": [{"period": "0y", "growth": {"raw": 0.15}, "epsEstimate": {"current": {"raw": 52.0}, "90daysAgo": {"raw": 50.0}}}]},
+            }]
+        }
+    })
+    assert yf_parsed is not None
+    assert yf_parsed["forward_pe"] == 21.0
+    assert yf_parsed["fcf_yield_pct"] == 4.0
+    assert yf_parsed["cfo_to_pat"] == 1.2
+    assert yf_parsed["eps_revision_90d_pct"] == 4.0
+
+    nse_parsed = NSEClient._parse_trade_and_corp_info(
+        {"metadata": {"pdSymbolPe": "23.4", "pdSectorPe": "25.1"}},
+        {"securityWiseDP": {"deliveryToTradedQuantity": "56.78", "deliveryQuantity": 1000, "quantityTraded": 1761}},
+        [{"an_dt": "04-Dec-2026", "subject": "Resignation of Statutory Auditor due to pre-occupation"}],
+        {"shareholdings_patterns": {"data": [{"Promoter & Promoter Group": "51.20", "Pledged": "12.5", "FII": "21.0", "DII": "18.5"}]}},
+    )
+    assert nse_parsed["delivery_pct"] == 56.78
+    assert nse_parsed["symbol_pe"] == 23.4
+    assert nse_parsed["pledge_pct"] == 12.5
+    assert len(nse_parsed["governance_alerts"]) == 1
+
+
+def test_main_endpoints_contract():
+    import asyncio
+    import time
+    import main
+
+    # Build 260 synthetic daily bars
+    base_ts = 1700000000
+    daily = []
+    for i in range(260):
+        c = 1200.0 + i * 0.5 + (8.0 if i % 10 < 5 else -6.0)
+        daily.append({
+            "time": base_ts + i * 86400,
+            "open": c - 3.0,
+            "high": c + 6.0,
+            "low": c - 7.0,
+            "close": c,
+            "volume": 1000000 + (i % 5) * 100000,
+        })
+
+    # Seed caches so no live network call is needed
+    main.daily_chart_cache["ICICIBANK"] = (time.monotonic(), daily)
+    main.daily_chart_cache["^NSEI"] = (time.monotonic(), daily)
+    main.fundamentals_cache["ICICIBANK"] = (time.monotonic(), _strong_fundamentals(1330.0))
+    main.nse_stock_info_cache["ICICIBANK"] = (time.monotonic(), {"delivery_pct": 55.0, "pledge_pct": 0.0, "governance_alerts": []})
+    main.participant_oi_cache = (time.monotonic(), {"fii_fut_long_pct": 51.0})
+
+    orig_intraday = main.yahoo.fetch_intraday_chart
+
+    async def _fake_intraday(_sym: str):
+        return [{"time": daily[-1]["time"], "open": 1325.0, "high": 1335.0, "low": 1322.0, "close": 1330.0, "volume": 500000}]
+
+    main.yahoo.fetch_intraday_chart = _fake_intraday
+    try:
+        chart_res = asyncio.run(main.get_stock_chart("ICICIBANK"))
+        assert "resistance_zones" in chart_res
+        assert "technical_summary" in chart_res
+        assert "atr14" in chart_res["technical_summary"]
+        assert "risk_reward" in chart_res["technical_summary"]
+
+        analysis_res = asyncio.run(main.get_stock_analysis("ICICIBANK"))
+        assert analysis_res["symbol"] == "ICICIBANK"
+        assert analysis_res["sector_mode"] == "BANK_FINANCIALS"
+        for key in ("verdict", "verdict_subtitle", "thesis", "scores", "valuation_summary", "playbook", "levels", "tabs", "red_flag_count"):
+            assert key in analysis_res
+    finally:
+        main.yahoo.fetch_intraday_chart = orig_intraday
+
+
+if __name__ == "__main__":
+    test_invest_verdict()
+    test_hold_and_average_verdict()
+    test_dip_below_200dma_is_accumulate_not_sell()
+    test_hold_wait_for_s1_verdict()
+    test_missing_fundamentals_and_hold_do_not_add()
+    test_sell_exit_override_and_breakdown()
+    test_bank_financials_sector_mode()
+    test_yahoo_and_nse_parsers()
+    test_main_endpoints_contract()
+    print("ALL STOCK ADVISOR TESTS PASSED")

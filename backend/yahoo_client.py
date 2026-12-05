@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote
@@ -10,6 +11,34 @@ import httpx
 
 IST = timezone(timedelta(hours=5, minutes=30))
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1d&range=5d"
+YAHOO_CRUMB_URL = "https://query1.finance.yahoo.com/v1/test/getcrumb"
+YAHOO_SUMMARY_URL = "https://query1.finance.yahoo.com/v10/finance/quoteSummary/{ticker}"
+YAHOO_SUMMARY_MODULES = (
+    "summaryDetail,defaultKeyStatistics,financialData,earningsTrend,"
+    "earningsHistory,incomeStatementHistory,balanceSheetHistory,"
+    "cashflowStatementHistory,majorHoldersBreakdown,calendarEvents"
+)
+
+
+def _raw_num(val: Any) -> Optional[float]:
+    """Extract numeric float from Yahoo Finance `{raw, fmt}` dict or scalar."""
+    if val is None:
+        return None
+    if isinstance(val, dict):
+        val = val.get("raw")
+    if isinstance(val, bool) or val is None:
+        return None
+    try:
+        out = float(val)
+        return out if out == out else None  # reject NaN
+    except (TypeError, ValueError):
+        return None
+
+
+def _cagr(latest: Optional[float], earliest: Optional[float], periods: int) -> Optional[float]:
+    if latest is None or earliest is None or periods <= 0 or earliest <= 0 or latest <= 0:
+        return None
+    return ((latest / earliest) ** (1.0 / periods) - 1.0) * 100.0
 
 
 def _extract_prev_close_from_bars(result: Dict[str, Any], meta: Dict[str, Any]) -> Optional[float]:
@@ -51,6 +80,9 @@ class YahooFinanceClient:
             follow_redirects=True,
         )
         self._sem = asyncio.Semaphore(concurrency)
+        self._crumb: Optional[str] = None
+        self._crumb_ts: float = 0.0
+        self._crumb_lock = asyncio.Lock()
 
     async def _fetch_one(self, ticker_symbol: str, out_symbol: str) -> Optional[Dict[str, Any]]:
         ticker = quote(ticker_symbol, safe="")
@@ -141,7 +173,9 @@ class YahooFinanceClient:
                     return None
 
                 price_f = float(meta.get("regularMarketPrice") or bars[-1][2])
-                start_close = float(meta.get("chartPreviousClose") or bars[0][2])
+                # chartPreviousClose can refer to the latest session, not the selected
+                # chart range. Use the first returned daily close as the range baseline.
+                start_close = float(bars[0][2])
                 period_high = max(b[0] for b in bars)
                 period_low = min(b[1] for b in bars)
                 total_vol = int(sum(b[3] for b in bars))
@@ -172,6 +206,323 @@ class YahooFinanceClient:
                 }
             except Exception:
                 return None
+
+    @staticmethod
+    def _parse_chart_candles(payload: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+        results = payload.get("chart", {}).get("result") or []
+        if not results:
+            return None
+
+        result = results[0]
+        timestamps = result.get("timestamp") or []
+        quote_data = (result.get("indicators", {}).get("quote") or [{}])[0]
+        opens = quote_data.get("open") or []
+        highs = quote_data.get("high") or []
+        lows = quote_data.get("low") or []
+        closes = quote_data.get("close") or []
+        volumes = quote_data.get("volume") or []
+
+        candles = []
+        for ts, open_price, high, low, close, volume in zip(
+            timestamps, opens, highs, lows, closes, volumes
+        ):
+            if any(value is None for value in (ts, open_price, high, low, close)):
+                continue
+            candles.append({
+                "time": int(ts),
+                "open": float(open_price),
+                "high": float(high),
+                "low": float(low),
+                "close": float(close),
+                "volume": int(volume or 0),
+            })
+        return candles or None
+
+    async def _fetch_raw_chart_candles(
+        self,
+        ticker_symbol: str,
+        interval: str,
+        yahoo_range: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        ticker = quote(ticker_symbol, safe="")
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval={interval}&range={yahoo_range}"
+        async with self._sem:
+            try:
+                resp = await self._client.get(url)
+                if resp.status_code != 200:
+                    return None
+                return self._parse_chart_candles(resp.json())
+            except Exception:
+                return None
+
+    async def _fetch_chart_candles(
+        self,
+        symbol: str,
+        interval: str,
+        yahoo_range: str,
+    ) -> Optional[List[Dict[str, Any]]]:
+        return await self._fetch_raw_chart_candles(f"{symbol}.NS", interval, yahoo_range)
+
+    async def fetch_chart_series(
+        self,
+        symbol: str,
+        interval: str = "1d",
+        yahoo_range: str = "6mo",
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch OHLCV candles for one NSE-listed stock at a given interval and range."""
+        return await self._fetch_chart_candles(symbol, interval=interval, yahoo_range=yahoo_range)
+
+    async def fetch_intraday_chart(self, symbol: str) -> Optional[List[Dict[str, Any]]]:
+        """Fetch 5-minute intraday candles for one NSE-listed stock."""
+        return await self._fetch_chart_candles(symbol, interval="5m", yahoo_range="1d")
+
+    async def fetch_daily_chart(
+        self,
+        symbol: str,
+        yahoo_range: str = "2y",
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch daily OHLCV candles for one NSE-listed stock."""
+        return await self._fetch_chart_candles(symbol, interval="1d", yahoo_range=yahoo_range)
+
+    async def fetch_index_daily_chart(
+        self,
+        index_ticker: str = "^NSEI",
+        yahoo_range: str = "2y",
+    ) -> Optional[List[Dict[str, Any]]]:
+        """Fetch daily OHLCV candles for a Yahoo index ticker such as ^NSEI."""
+        return await self._fetch_raw_chart_candles(index_ticker, interval="1d", yahoo_range=yahoo_range)
+
+    async def _ensure_crumb(self, force: bool = False) -> Optional[str]:
+        async with self._crumb_lock:
+            if not force and self._crumb and (time.monotonic() - self._crumb_ts) < 1800:
+                return self._crumb
+            try:
+                # Seed Yahoo session cookies before requesting crumb.
+                await self._client.get("https://fc.yahoo.com", headers={"Accept": "text/html"})
+                resp = await self._client.get(YAHOO_CRUMB_URL, headers={"Accept": "text/plain"})
+                if resp.status_code == 200:
+                    crumb = resp.text.strip()
+                    if crumb and "<" not in crumb:
+                        self._crumb = crumb
+                        self._crumb_ts = time.monotonic()
+                        return crumb
+            except Exception:
+                return None
+            return None
+
+    @staticmethod
+    def _parse_quote_summary(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        results = payload.get("quoteSummary", {}).get("result") or []
+        if not results:
+            return None
+        root = results[0] or {}
+        sd = root.get("summaryDetail") or {}
+        ks = root.get("defaultKeyStatistics") or {}
+        fd = root.get("financialData") or {}
+        et = root.get("earningsTrend") or {}
+        eh = root.get("earningsHistory") or {}
+        inc_stmts = (root.get("incomeStatementHistory") or {}).get("incomeStatementHistory") or []
+        bal_stmts = (root.get("balanceSheetHistory") or {}).get("balanceSheetStatements") or []
+        cf_stmts = (root.get("cashflowStatementHistory") or {}).get("cashflowStatements") or []
+        holders = root.get("majorHoldersBreakdown") or {}
+        cal = (root.get("calendarEvents") or {}).get("earnings") or {}
+
+        market_cap = _raw_num(sd.get("marketCap")) or _raw_num(ks.get("enterpriseValue"))
+        fcf = _raw_num(fd.get("freeCashflow"))
+        ocf = _raw_num(fd.get("operatingCashflow"))
+        total_debt = _raw_num(fd.get("totalDebt"))
+        total_cash = _raw_num(fd.get("totalCash"))
+        ebitda = _raw_num(fd.get("ebitda"))
+
+        fcf_yield = round((fcf / market_cap) * 100.0, 2) if (fcf is not None and market_cap and market_cap > 0) else None
+        net_debt_to_ebitda = (
+            round((total_debt - (total_cash or 0.0)) / ebitda, 2)
+            if (total_debt is not None and ebitda and ebitda > 0)
+            else None
+        )
+
+        # Latest and historical statement derivations
+        latest_inc = inc_stmts[0] if inc_stmts else {}
+        latest_bal = bal_stmts[0] if bal_stmts else {}
+        latest_cf = cf_stmts[0] if cf_stmts else {}
+
+        net_income = _raw_num(latest_inc.get("netIncome")) or _raw_num(latest_cf.get("netIncome"))
+        ebit = _raw_num(latest_inc.get("ebit")) or _raw_num(latest_inc.get("operatingIncome"))
+        interest_exp = _raw_num(latest_inc.get("interestExpense"))
+        total_assets = _raw_num(latest_bal.get("totalAssets"))
+        curr_liab = _raw_num(latest_bal.get("totalCurrentLiabilities"))
+
+        roce: Optional[float] = None
+        if ebit is not None and total_assets is not None and curr_liab is not None:
+            cap_employed = total_assets - curr_liab
+            if cap_employed > 0:
+                roce = round((ebit / cap_employed) * 100.0, 2)
+
+        icr: Optional[float] = None
+        if ebit is not None and interest_exp is not None and abs(interest_exp) > 0:
+            icr = round(ebit / abs(interest_exp), 2)
+
+        cfo_to_pat: Optional[float] = None
+        if ocf is not None and net_income is not None and net_income > 0:
+            cfo_to_pat = round(ocf / net_income, 2)
+        else:
+            cf_ocf = _raw_num(latest_cf.get("totalCashFromOperatingActivities"))
+            if cf_ocf is not None and net_income is not None and net_income > 0:
+                cfo_to_pat = round(cf_ocf / net_income, 2)
+
+        cfo_pat_ratios: List[float] = []
+        fcf_positive_years = 0
+        fcf_total_years = 0
+        for idx, cf_row in enumerate(cf_stmts[:3]):
+            row_ocf = _raw_num(cf_row.get("totalCashFromOperatingActivities"))
+            row_capex = _raw_num(cf_row.get("capitalExpenditures"))
+            row_ni = _raw_num(cf_row.get("netIncome"))
+            if row_ni is None and idx < len(inc_stmts):
+                row_ni = _raw_num(inc_stmts[idx].get("netIncome"))
+            if row_ocf is not None and row_ni is not None and row_ni > 0:
+                cfo_pat_ratios.append(row_ocf / row_ni)
+            if row_ocf is not None and row_capex is not None:
+                fcf_total_years += 1
+                if (row_ocf - abs(row_capex)) > 0:
+                    fcf_positive_years += 1
+        cfo_to_pat_3y = round(sum(cfo_pat_ratios) / len(cfo_pat_ratios), 2) if cfo_pat_ratios else cfo_to_pat
+
+        # Operating margin 3Y average & delta (bps)
+        opm_now = _raw_num(fd.get("operatingMargins"))
+        opm_hist: List[float] = []
+        for row in inc_stmts[:3]:
+            rev = _raw_num(row.get("totalRevenue"))
+            op_inc = _raw_num(row.get("operatingIncome"))
+            if rev and op_inc is not None and rev > 0:
+                opm_hist.append(op_inc / rev)
+        opm_3y_avg = (sum(opm_hist) / len(opm_hist)) if opm_hist else opm_now
+        opm_delta_bps = (
+            round((opm_now - opm_3y_avg) * 10000.0, 0)
+            if (opm_now is not None and opm_3y_avg is not None)
+            else None
+        )
+
+        # 3Y Revenue & Net Income CAGR
+        revs = [_raw_num(r.get("totalRevenue")) for r in inc_stmts]
+        revs = [r for r in revs if r is not None]
+        rev_cagr_3y = _cagr(revs[0], revs[-1], len(revs) - 1) if len(revs) >= 2 else None
+
+        nis = [_raw_num(r.get("netIncome")) for r in inc_stmts]
+        nis = [n for n in nis if n is not None]
+        eps_cagr_3y = _cagr(nis[0], nis[-1], len(nis) - 1) if len(nis) >= 2 else None
+
+        # Share count dilution CAGR
+        shares_hist = [_raw_num(b.get("commonStock")) for b in bal_stmts]
+        shares_hist = [s for s in shares_hist if s is not None]
+        share_count_cagr = (
+            _cagr(shares_hist[0], shares_hist[-1], len(shares_hist) - 1)
+            if len(shares_hist) >= 2
+            else None
+        )
+
+        # Earnings trend: NTM growth, 2Y CAGR, 90d EPS revision
+        trend_list = et.get("trend") or []
+        trend_0y = next((t for t in trend_list if t.get("period") == "0y"), None)
+        trend_1y = next((t for t in trend_list if t.get("period") == "+1y"), None)
+        chosen_trend = trend_1y or trend_0y or {}
+        fwd_eps_growth = _raw_num(chosen_trend.get("growth"))
+        if fwd_eps_growth is None:
+            fwd_eps_growth = _raw_num(fd.get("earningsGrowth"))
+
+        eps_est = (trend_0y or chosen_trend).get("epsEstimate") or {}
+        eps_curr = _raw_num(eps_est.get("current"))
+        eps_90d = _raw_num(eps_est.get("90daysAgo"))
+        eps_rev_90d_pct = (
+            round(((eps_curr - eps_90d) / abs(eps_90d)) * 100.0, 2)
+            if (eps_curr is not None and eps_90d is not None and abs(eps_90d) > 1e-6)
+            else None
+        )
+
+        # Latest quarterly EPS surprise
+        hist_list = eh.get("history") or []
+        latest_surprise = _raw_num(hist_list[-1].get("surprisePercent")) if hist_list else None
+
+        # Next earnings date
+        next_earnings_date: Optional[str] = None
+        days_to_earnings: Optional[int] = None
+        earn_dates = cal.get("earningsDate") or []
+        if earn_dates:
+            ts = _raw_num(earn_dates[0])
+            if ts is not None:
+                dt = datetime.fromtimestamp(ts, tz=IST).date()
+                next_earnings_date = dt.isoformat()
+                days_to_earnings = (dt - datetime.now(IST).date()).days
+
+        div_yield = _raw_num(sd.get("dividendYield"))
+        payout = _raw_num(sd.get("payoutRatio"))
+        roe = _raw_num(fd.get("returnOnEquity"))
+        roa = _raw_num(fd.get("returnOnAssets"))
+        ebitda_margin = _raw_num(fd.get("ebitdaMargins"))
+        rev_growth = _raw_num(fd.get("revenueGrowth"))
+        insider_pct = _raw_num(holders.get("insidersPercentHeld"))
+        inst_pct = _raw_num(holders.get("institutionsPercentHeld"))
+
+        return {
+            "trailing_pe": _raw_num(sd.get("trailingPE")),
+            "forward_pe": _raw_num(sd.get("forwardPE")) or _raw_num(ks.get("forwardPE")),
+            "peg_ratio": _raw_num(ks.get("pegRatio")),
+            "price_to_book": _raw_num(ks.get("priceToBook")),
+            "ev_to_ebitda": _raw_num(ks.get("enterpriseToEbitda")),
+            "market_cap": market_cap,
+            "beta": _raw_num(sd.get("beta")) or _raw_num(ks.get("beta")),
+            "dividend_yield_pct": round(div_yield * 100.0, 2) if div_yield is not None else None,
+            "payout_ratio_pct": round(payout * 100.0, 2) if payout is not None else None,
+            "target_mean_price": _raw_num(fd.get("targetMeanPrice")),
+            "target_high_price": _raw_num(fd.get("targetHighPrice")),
+            "target_low_price": _raw_num(fd.get("targetLowPrice")),
+            "roe_pct": round(roe * 100.0, 2) if roe is not None else None,
+            "roa_pct": round(roa * 100.0, 2) if roa is not None else None,
+            "roce_pct": roce,
+            "ebitda_margin_pct": round(ebitda_margin * 100.0, 2) if ebitda_margin is not None else None,
+            "opm_pct": round(opm_now * 100.0, 2) if opm_now is not None else None,
+            "opm_delta_bps": opm_delta_bps,
+            "fcf_yield_pct": fcf_yield,
+            "free_cash_flow": fcf,
+            "cfo_to_pat": cfo_to_pat,
+            "cfo_to_pat_3y": cfo_to_pat_3y,
+            "fcf_positive_years": fcf_positive_years,
+            "fcf_total_years": fcf_total_years,
+            "net_debt_to_ebitda": net_debt_to_ebitda,
+            "icr": icr,
+            "rev_growth_pct": round(rev_growth * 100.0, 2) if rev_growth is not None else None,
+            "rev_cagr_3y_pct": round(rev_cagr_3y, 2) if rev_cagr_3y is not None else None,
+            "fwd_eps_growth_pct": round(fwd_eps_growth * 100.0, 2) if fwd_eps_growth is not None else None,
+            "eps_cagr_3y_pct": round(eps_cagr_3y, 2) if eps_cagr_3y is not None else None,
+            "eps_revision_90d_pct": eps_rev_90d_pct,
+            "latest_eps_surprise_pct": round(latest_surprise * 100.0, 2) if latest_surprise is not None else None,
+            "share_count_cagr_pct": round(share_count_cagr, 2) if share_count_cagr is not None else None,
+            "insider_pct": round(insider_pct * 100.0, 2) if insider_pct is not None else None,
+            "institution_pct": round(inst_pct * 100.0, 2) if inst_pct is not None else None,
+            "next_earnings_date": next_earnings_date,
+            "days_to_earnings": days_to_earnings,
+        }
+
+    async def fetch_stock_fundamentals(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Fetch Yahoo quoteSummary fundamental modules using cookie+crumb; never raises."""
+        ticker = quote(f"{symbol.strip().upper()}.NS", safe="")
+        try:
+            crumb = await self._ensure_crumb()
+            if not crumb:
+                return None
+            url = f"{YAHOO_SUMMARY_URL.format(ticker=ticker)}?modules={YAHOO_SUMMARY_MODULES}&crumb={quote(crumb, safe='')}"
+            async with self._sem:
+                resp = await self._client.get(url)
+                if resp.status_code in (401, 403):
+                    crumb = await self._ensure_crumb(force=True)
+                    if not crumb:
+                        return None
+                    url = f"{YAHOO_SUMMARY_URL.format(ticker=ticker)}?modules={YAHOO_SUMMARY_MODULES}&crumb={quote(crumb, safe='')}"
+                    resp = await self._client.get(url)
+                if resp.status_code != 200:
+                    return None
+                return self._parse_quote_summary(resp.json())
+        except Exception:
+            return None
 
     async def fetch_range_quotes(
         self,

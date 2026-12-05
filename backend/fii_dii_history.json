@@ -1,0 +1,15 @@
+[
+  {
+    "date": "2026-12-04",
+    "fii_buy": 12452.48,
+    "fii_sell": 12908.79,
+    "fii_net": -456.31,
+    "dii_buy": 16147.01,
+    "dii_sell": 15403.82,
+    "dii_net": 743.19,
+    "total_buy": 28599.49,
+    "total_sell": 28312.61,
+    "total_net": 286.88,
+    "source": "NSE"
+  }
+]
