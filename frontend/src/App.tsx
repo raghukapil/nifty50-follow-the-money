@@ -34,14 +34,58 @@ function fmtPlainCr(val: number): string {
   })} Cr`;
 }
 
+function todayInIndia(): string {
+  const parts = new Intl.DateTimeFormat("en-CA", {
+    timeZone: "Asia/Kolkata",
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date());
+  const part = (type: string) => parts.find((item) => item.type === type)?.value ?? "";
+  return `${part("year")}-${part("month")}-${part("day")}`;
+}
+
+function dealField(deal: Record<string, unknown>, keys: string[]): string {
+  const value = keys.map((key) => deal[key]).find((item) => item !== undefined && item !== null && item !== "");
+  return value === undefined ? "—" : String(value);
+}
+
+function DealsTable({ title, deals }: { title: string; deals: Array<Record<string, unknown>> }) {
+  if (!deals.length) return null;
+  return (
+    <div style={{ marginTop: 18 }}>
+      <h3 style={{ margin: "0 0 8px", fontSize: 14 }}>{title}</h3>
+      <div className="inst-table-wrap">
+        <table className="inst-table">
+          <thead><tr><th>Date</th><th>Symbol</th><th>Client</th><th>Side</th><th>Quantity</th><th>Price</th></tr></thead>
+          <tbody>
+            {deals.map((deal, index) => (
+              <tr key={`${dealField(deal, ["symbol"])}-${dealField(deal, ["clientName", "client_name"])}-${index}`}>
+                <td>{dealField(deal, ["date", "tradeDate", "trade_date"])}</td>
+                <td><strong>{dealField(deal, ["symbol"])}</strong></td>
+                <td>{dealField(deal, ["clientName", "client_name", "client"])}</td>
+                <td>{dealField(deal, ["buySell", "buy_sell", "transactionType", "side"])}</td>
+                <td>{dealField(deal, ["quantity", "qty"])}</td>
+                <td>{dealField(deal, ["price", "tradePrice", "trade_price"])}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  );
+}
+
 export default function App() {
   const [payload, setPayload] = useState<FlowSnapshot | null>(null);
   const [rangeSnapshot, setRangeSnapshot] = useState<FlowSnapshot | null>(null);
   const [loadingRange, setLoadingRange] = useState<boolean>(false);
   const [institutional, setInstitutional] = useState<InstitutionalSummary | null>(null);
   const [loadingInst, setLoadingInst] = useState<boolean>(false);
+  const [instActionError, setInstActionError] = useState<string | null>(null);
   const [showLogForm, setShowLogForm] = useState<boolean>(false);
-  const [logDate, setLogDate] = useState<string>(() => new Date().toISOString().slice(0, 10));
+  const [logDate, setLogDate] = useState<string>(() => todayInIndia());
+  const [writeToken, setWriteToken] = useState<string>("");
   const [fiiBuyInput, setFiiBuyInput] = useState<string>("");
   const [fiiSellInput, setFiiSellInput] = useState<string>("");
   const [diiBuyInput, setDiiBuyInput] = useState<string>("");
@@ -60,11 +104,24 @@ export default function App() {
     setLoadingInst(true);
     const url = `${API_BASE}/api/institutional/summary${forceRefresh ? "?refresh=true" : ""}`;
     fetch(url)
-      .then((r) => r.json())
-      .then((data: InstitutionalSummary) => setInstitutional(data))
-      .catch(() => null)
+      .then((r) => {
+        if (!r.ok) throw new Error(`Institutional data request failed (${r.status}).`);
+        return r.json();
+      })
+      .then((data: InstitutionalSummary) => {
+        setInstitutional(data);
+        setInstActionError(null);
+      })
+      .catch((err: unknown) => {
+        setInstActionError(err instanceof Error ? err.message : "Could not load institutional data.");
+      })
       .finally(() => setLoadingInst(false));
   }, []);
+
+  useEffect(() => {
+    const timer = window.setInterval(() => fetchInstitutional(false), 900_000);
+    return () => window.clearInterval(timer);
+  }, [fetchInstitutional]);
 
   useEffect(() => {
     let ws: WebSocket | null = null;
@@ -197,7 +254,8 @@ export default function App() {
   }, []);
 
   const handleToggleStock = useCallback((symbol: string) => {
-    setSelectedSymbol((prev) => (prev === symbol ? null : symbol));
+    setSelectedSymbol(symbol);
+    setDrawerOpen(true);
   }, []);
 
   const handleTileClick = (symbol: string) => {
@@ -235,10 +293,13 @@ export default function App() {
   const handleSaveFiiDii = async (e: React.FormEvent) => {
     e.preventDefault();
     setSavingInst(true);
+    setInstActionError(null);
     try {
+      const headers: Record<string, string> = { "Content-Type": "application/json" };
+      if (writeToken.trim()) headers.Authorization = `Bearer ${writeToken.trim()}`;
       const resp = await fetch(`${API_BASE}/api/institutional/fii-dii`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers,
         body: JSON.stringify({
           date: logDate,
           fii_buy: Number(fiiBuyInput) || 0,
@@ -247,28 +308,35 @@ export default function App() {
           dii_sell: Number(diiSellInput) || 0,
         }),
       });
-      if (resp.ok) {
-        const updated: InstitutionalSummary = await resp.json();
-        setInstitutional(updated);
-        setShowLogForm(false);
-        setFiiBuyInput("");
-        setFiiSellInput("");
-        setDiiBuyInput("");
-        setDiiSellInput("");
-      }
+      const result = await resp.json();
+      if (!resp.ok) throw new Error(result?.detail || `Save failed (${resp.status}).`);
+      setInstitutional(result as InstitutionalSummary);
+      setShowLogForm(false);
+      setFiiBuyInput("");
+      setFiiSellInput("");
+      setDiiBuyInput("");
+      setDiiSellInput("");
+    } catch (err) {
+      setInstActionError(err instanceof Error ? err.message : "Could not save FII/DII data.");
     } finally {
       setSavingInst(false);
     }
   };
 
   const handleDeleteFiiDii = async (dateStr: string) => {
-    const resp = await fetch(
-      `${API_BASE}/api/institutional/fii-dii/${encodeURIComponent(dateStr)}`,
-      { method: "DELETE" }
-    );
-    if (resp.ok) {
-      const updated: InstitutionalSummary = await resp.json();
-      setInstitutional(updated);
+    setInstActionError(null);
+    try {
+      const headers: Record<string, string> = {};
+      if (writeToken.trim()) headers.Authorization = `Bearer ${writeToken.trim()}`;
+      const resp = await fetch(
+        `${API_BASE}/api/institutional/fii-dii/${encodeURIComponent(dateStr)}`,
+        { method: "DELETE", headers }
+      );
+      const result = await resp.json();
+      if (!resp.ok) throw new Error(result?.detail || `Delete failed (${resp.status}).`);
+      setInstitutional(result as InstitutionalSummary);
+    } catch (err) {
+      setInstActionError(err instanceof Error ? err.message : "Could not delete FII/DII data.");
     }
   };
 
@@ -304,11 +372,11 @@ export default function App() {
       </header>
 
       <h1>
-        {topSectorLabel} is drawing the most money{" "}
+        Positive pressure is highest in {topSectorLabel}{" "}
         <span>{activeTimeframeLabel.toLowerCase()}</span>
       </h1>
       <p className="sub">
-        Every line is money moving through the index you pick – from the index, into sectors, down to single stocks.
+        Estimated pressure is calculated from traded value and each close price’s position in its high–low range, then grouped by sector and stock.
       </p>
 
       <div className="bar">
@@ -366,7 +434,7 @@ export default function App() {
       {/* 3-Card Stats Row */}
       <div className="stats">
         <div className="stat">
-          <small>{selectedIndexMeta.label}</small>
+          <small>{selectedIndexMeta.label} · {snapshot?.source || "waiting for source"}</small>
           <strong>
             {snapshot?.index
               ? snapshot.index.price.toLocaleString("en-IN", {
@@ -390,26 +458,35 @@ export default function App() {
                 )} (${formatPct(snapshot.index.change_pct)}) ${activeTimeframeLabel.toLowerCase()}`
               : "Waiting for index quote"}
           </small>
+          {snapshot?.index?.change_pct_source && (
+            <small>{snapshot.index.change_pct_source}</small>
+          )}
         </div>
 
         <div className="stat">
-          <small>Net flow ({activeTimeframeLabel.toLowerCase()})</small>
+          <small>Estimated net pressure ({activeTimeframeLabel.toLowerCase()})</small>
           <strong className={netFlow >= 0 ? "up" : "dn"}>
             {formatCr(netFlow)}
           </strong>
           <small>
-            {buyCount} stocks buying, {sellCount} selling
+            {buyCount} positive, {sellCount} negative pressure proxies
           </small>
         </div>
 
         <div className="stat">
-          <small>Buy-side share</small>
+          <small>Positive-pressure share</small>
           <strong>{buyShare}%</strong>
           <div className="split">
             <i style={{ width: `${buyShare}%` }} />
           </div>
         </div>
       </div>
+
+      {snapshot?.error && (
+        <div role="status" className="empty-state" style={{ marginBottom: 14 }}>
+          Quote refresh issue: {snapshot.error} The displayed values may be from the last successful update ({updatedLabel}).
+        </div>
+      )}
 
       {!snapshot || stocks.length === 0 ? (
         <div className="card empty-state">
@@ -483,6 +560,7 @@ export default function App() {
                       step="0.01"
                       className="inst-input"
                       placeholder="e.g. 14250"
+                      min="0"
                       value={fiiBuyInput}
                       onChange={(e) => setFiiBuyInput(e.target.value)}
                       required
@@ -496,6 +574,7 @@ export default function App() {
                       step="0.01"
                       className="inst-input"
                       placeholder="e.g. 12960"
+                      min="0"
                       value={fiiSellInput}
                       onChange={(e) => setFiiSellInput(e.target.value)}
                       required
@@ -509,6 +588,7 @@ export default function App() {
                       step="0.01"
                       className="inst-input"
                       placeholder="e.g. 11800"
+                      min="0"
                       value={diiBuyInput}
                       onChange={(e) => setDiiBuyInput(e.target.value)}
                       required
@@ -525,6 +605,18 @@ export default function App() {
                       value={diiSellInput}
                       onChange={(e) => setDiiSellInput(e.target.value)}
                       required
+                      min="0"
+                    />
+                  </div>
+                  <div className="inst-field">
+                    <label htmlFor="writeToken">Admin token (if configured)</label>
+                    <input
+                      id="writeToken"
+                      type="password"
+                      className="inst-input"
+                      autoComplete="off"
+                      value={writeToken}
+                      onChange={(e) => setWriteToken(e.target.value)}
                     />
                   </div>
                   <button
@@ -536,6 +628,16 @@ export default function App() {
                     {savingInst ? "Saving…" : "Save Day"}
                   </button>
                 </form>
+              )}
+              {instActionError && (
+                <div role="alert" style={{ color: "var(--out)", fontSize: 12.5, marginTop: 10 }}>
+                  {instActionError}
+                </div>
+              )}
+              {institutional?.error && (
+                <div role="status" style={{ color: "var(--mute)", fontSize: 12.5, marginTop: 8 }}>
+                  NSE update issue: {institutional.error}
+                </div>
               )}
 
               {latestDayInst ? (
@@ -662,12 +764,14 @@ export default function App() {
                   </div>
                 </div>
               )}
+              <DealsTable title="Nifty 50 bulk deals" deals={institutional?.bulk_deals ?? []} />
+              <DealsTable title="Nifty 50 block deals" deals={institutional?.block_deals ?? []} />
             </section>
 
             {/* Sectors */}
             <section className="card">
               <div className="card-head">
-                <h2>Sectors</h2>
+                <h2>Estimated pressure by sector</h2>
                 {focusSector && (
                   <button
                     type="button"
@@ -772,12 +876,14 @@ export default function App() {
       )}
 
       <footer>
-        Live quotes via {snapshot?.source || "backend stream"} · {stocks.length} constituents in{" "}
+        Quotes via {snapshot?.source || "backend stream"} · {stocks.length} constituents in{" "}
         {selectedIndexMeta.label} ({activeTimeframeLabel.toLowerCase()}).
       </footer>
 
       <StockDrawer
         stock={drawerStock}
+        quoteSource={snapshot?.source}
+        quoteUpdatedAt={snapshot?.updated_at_ist}
         onClose={() => setDrawerOpen(false)}
       />
     </div>

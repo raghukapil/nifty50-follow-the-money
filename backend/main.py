@@ -3,20 +3,30 @@
 from __future__ import annotations
 
 import asyncio
+import hmac
 import json
+import os
 import time
 from contextlib import asynccontextmanager
-from datetime import datetime, timezone, timedelta
+from datetime import date, datetime, timezone, timedelta
 from pathlib import Path
-from typing import Any, Dict, List, Set
+from typing import Any, Dict, List, Optional, Set
 
 import httpx
-from fastapi import FastAPI, WebSocket, WebSocketDisconnect
+from fastapi import FastAPI, Header, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.middleware.cors import CORSMiddleware
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from flow_engine import INDICES_CONFIG, SECTOR_MAP, build_flow_snapshot
 from nse_client import NSEClient
+from stock_advisor import build_stock_analysis
+from technicals import (
+    compute_moving_averages,
+    compute_resistance_zones,
+    compute_support_zones,
+    compute_technical_summary,
+    normalize_daily_candles,
+)
 from yahoo_client import YahooFinanceClient
 
 IST = timezone(timedelta(hours=5, minutes=30))
@@ -30,16 +40,26 @@ index_snapshots: Dict[str, Dict[str, Any]] = {
 }
 available_indices_meta = [{"key": cfg["key"], "label": cfg["label"]} for cfg in INDICES_CONFIG]
 RANGE_MAP = {"5d": "5d", "1m": "1mo", "3m": "3mo"}
+CHART_DAILY_SLICES: Dict[str, int] = {"1w": 7, "3m": 63, "6m": 126, "1y": 252}
+ALLOWED_CHART_INTERVALS = ("1m", "5m", "15m", "1h", "1d")
 range_cache: Dict[tuple[str, str], tuple[float, Dict[str, Any]]] = {}
-FII_DII_HISTORY_PATH = Path(__file__).parent / "fii_dii_history.json"
+daily_chart_cache: Dict[str, tuple[float, List[Dict[str, Any]]]] = {}
+intraday_chart_cache: Dict[tuple[str, str, str], tuple[float, List[Dict[str, Any]]]] = {}
+fundamentals_cache: Dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
+nse_stock_info_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+participant_oi_cache: Optional[tuple[float, Optional[Dict[str, Any]]]] = None
+FII_DII_HISTORY_PATH = Path(
+    os.getenv("FII_DII_HISTORY_PATH", str(Path(__file__).parent / "fii_dii_history.json"))
+).expanduser()
+FII_DII_WRITE_TOKEN = os.getenv("FII_DII_WRITE_TOKEN", "")
 
 
 class FiiDiiEntryRequest(BaseModel):
-    date: str
-    fii_buy: float
-    fii_sell: float
-    dii_buy: float
-    dii_sell: float
+    date: date
+    fii_buy: float = Field(ge=0, allow_inf_nan=False)
+    fii_sell: float = Field(ge=0, allow_inf_nan=False)
+    dii_buy: float = Field(ge=0, allow_inf_nan=False)
+    dii_sell: float = Field(ge=0, allow_inf_nan=False)
 
 
 def _parse_num(val: Any) -> float:
@@ -57,7 +77,7 @@ def _normalize_date(raw_date: str) -> str:
             return datetime.strptime(txt, fmt).strftime("%Y-%m-%d")
         except ValueError:
             continue
-    return datetime.now(IST).strftime("%Y-%m-%d")
+    raise ValueError(f"Invalid date: {raw_date!r}")
 
 
 def _load_fii_dii_history() -> List[Dict[str, Any]]:
@@ -74,8 +94,18 @@ def _load_fii_dii_history() -> List[Dict[str, Any]]:
 
 def _save_fii_dii_history(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     ordered = sorted(rows, key=lambda r: str(r.get("date", "")), reverse=True)[:90]
-    FII_DII_HISTORY_PATH.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
+    FII_DII_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = FII_DII_HISTORY_PATH.with_suffix(FII_DII_HISTORY_PATH.suffix + ".tmp")
+    temp_path.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
+    temp_path.replace(FII_DII_HISTORY_PATH)
     return ordered
+
+
+def _authorize_fii_dii_write(authorization: str | None) -> None:
+    if FII_DII_WRITE_TOKEN and not hmac.compare_digest(
+        authorization or "", f"Bearer {FII_DII_WRITE_TOKEN}"
+    ):
+        raise HTTPException(status_code=401, detail="A valid FII/DII write token is required.")
 
 
 def _upsert_fii_dii_entry(
@@ -130,14 +160,20 @@ def _record_nse_fii_dii(fii_dii_rows: List[Dict[str, Any]]) -> List[Dict[str, An
     if not fii_row and not dii_row:
         return _load_fii_dii_history()
     raw_date = str((fii_row or dii_row or {}).get("date") or "")
-    return _upsert_fii_dii_entry(
-        date_str=raw_date,
-        fii_buy=_parse_num(fii_row.get("buyValue") if fii_row else 0),
-        fii_sell=_parse_num(fii_row.get("sellValue") if fii_row else 0),
-        dii_buy=_parse_num(dii_row.get("buyValue") if dii_row else 0),
-        dii_sell=_parse_num(dii_row.get("sellValue") if dii_row else 0),
-        source="NSE",
-    )
+    if not raw_date:
+        return _load_fii_dii_history()
+    try:
+        return _upsert_fii_dii_entry(
+            date_str=raw_date,
+            fii_buy=_parse_num(fii_row.get("buyValue") if fii_row else 0),
+            fii_sell=_parse_num(fii_row.get("sellValue") if fii_row else 0),
+            dii_buy=_parse_num(dii_row.get("buyValue") if dii_row else 0),
+            dii_sell=_parse_num(dii_row.get("sellValue") if dii_row else 0),
+            source="NSE",
+        )
+    except (TypeError, ValueError) as exc:
+        print(f"[Institutional Poller] skipping malformed NSE FII/DII row: {exc}")
+        return _load_fii_dii_history()
 
 
 _initial_hist = _load_fii_dii_history()
@@ -199,29 +235,37 @@ async def poll_nse_loop() -> None:
             continue
 
         raw_by_index: Dict[str, Any] = {}
-        source = "NSE"
+        source_by_index: Dict[str, str] = {}
         now_mono = time.monotonic()
 
         if now_mono >= nse_blocked_until:
-            try:
-                results = await asyncio.gather(
-                    *(nse.fetch_index(cfg["nse_name"]) for cfg in INDICES_CONFIG)
-                )
-                for cfg, rows in zip(INDICES_CONFIG, results):
-                    raw_by_index[cfg["key"]] = rows
-            except httpx.HTTPStatusError as exc:
-                cooldown = 600 if exc.response.status_code == 403 else 60
+            results = await asyncio.gather(
+                *(nse.fetch_index(cfg["nse_name"]) for cfg in INDICES_CONFIG),
+                return_exceptions=True,
+            )
+            nse_errors = [result for result in results if isinstance(result, Exception)]
+            for cfg, rows in zip(INDICES_CONFIG, results):
+                if isinstance(rows, Exception) or not rows:
+                    continue
+                raw_by_index[cfg["key"]] = rows
+                source_by_index[cfg["key"]] = "NSE"
+            if nse_errors and not raw_by_index:
+                status_codes = [
+                    err.response.status_code
+                    for err in nse_errors
+                    if isinstance(err, httpx.HTTPStatusError)
+                ]
+                cooldown = 600 if 403 in status_codes else 60
                 nse_blocked_until = now_mono + cooldown
-                print(f"[NSE Poller] HTTP {exc.response.status_code}; switching to Yahoo Finance fallback for {cooldown}s.")
-            except Exception as exc:
-                nse_blocked_until = now_mono + 60
-                print(f"[NSE Poller] error ({exc}); switching to Yahoo Finance fallback for 60s.")
+                print(f"[NSE Poller] all index requests failed ({nse_errors[0]}); retrying in {cooldown}s.")
+            elif nse_errors:
+                print(f"[NSE Poller] {len(nse_errors)} index request(s) failed; retaining successful NSE data and filling gaps from Yahoo Finance.")
 
-        if not raw_by_index:
-            source = "YAHOO_FINANCE"
+        missing_cfgs = [cfg for cfg in INDICES_CONFIG if cfg["key"] not in raw_by_index]
+        if missing_cfgs:
             try:
                 quotes = await yahoo.fetch_quotes_map(unique_tickers)
-                for cfg in INDICES_CONFIG:
+                for cfg in missing_cfgs:
                     rows = []
                     idx_quote = quotes.get(cfg["yahoo_ticker"])
                     if idx_quote:
@@ -232,6 +276,7 @@ async def poll_nse_loop() -> None:
                             rows.append(st_quote)
                     if rows:
                         raw_by_index[cfg["key"]] = rows
+                        source_by_index[cfg["key"]] = "YAHOO_FINANCE"
             except Exception as exc:
                 print(f"[Yahoo Fallback] error: {exc}")
 
@@ -252,16 +297,32 @@ async def poll_nse_loop() -> None:
                     index_label=key,
                     sector_map=cfg["sectors"],
                 )
-                snap["source"] = source
+                snap_source = source_by_index.get(key, "UNKNOWN")
+                snap["source"] = snap_source
+                if snap.get("index"):
+                    snap["index"]["change_pct_source"] = (
+                        "NSE reported pChange"
+                        if snap_source == "NSE"
+                        else "Calculated from provider price and previous close"
+                    )
                 snap["updated_at_ist"] = ts_ist
                 index_snapshots[key] = snap
 
+            for cfg in INDICES_CONFIG:
+                key = cfg["key"]
+                if key not in raw_by_index:
+                    index_snapshots[key] = {
+                        **index_snapshots[key],
+                        "error": "No fresh quote received from NSE or Yahoo Finance.",
+                    }
+
             await broadcast(combined_snapshot_payload())
             error_backoff = 15
-            if not market_open:
+            has_nse_data = "NSE" in source_by_index.values()
+            sleep_s = (6 if has_nse_data else 20) if market_open else 60
+            if not market_open and len(raw_by_index) == len(INDICES_CONFIG):
                 closed_snapshot_fetched = True
-                print("[Poller] Market closed; fetched closing snapshot and paused live polling until next market open.")
-            sleep_s = (6 if source == "NSE" else 20) if market_open else 60
+                print("[Poller] Complete closing snapshot fetched; pausing until the next market session.")
             await asyncio.sleep(sleep_s)
         else:
             err_msg = "Unable to fetch Indian market index quotes from NSE or Yahoo Finance."
@@ -314,7 +375,10 @@ async def refresh_institutional_data() -> Dict[str, Any]:
 
 async def poll_institutional_loop() -> None:
     while True:
-        await refresh_institutional_data()
+        try:
+            await refresh_institutional_data()
+        except Exception as exc:
+            print(f"[Institutional Poller] unexpected error: {exc}")
         await asyncio.sleep(900)  # Refresh every 15 minutes
 
 
@@ -332,9 +396,16 @@ async def lifespan(_: FastAPI):
 
 
 app = FastAPI(title="Nifty 50 Follow the Money API", lifespan=lifespan)
+cors_origins = [
+    origin.strip()
+    for origin in os.getenv(
+        "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
+    ).split(",")
+    if origin.strip()
+]
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["*"],
+    allow_origins=cors_origins,
     allow_methods=["*"],
     allow_headers=["*"],
 )
@@ -377,6 +448,10 @@ async def get_snapshot(index: str = "ALL", range: str = "today") -> Dict[str, An
                 sector_map=cfg["sectors"],
             )
             snap["source"] = f"YAHOO_FINANCE ({r_key.upper()})"
+            if snap.get("index"):
+                snap["index"]["change_pct_source"] = (
+                    "Calculated from Yahoo Finance period start and latest price"
+                )
             snap["range"] = r_key
             snap["updated_at_ist"] = datetime.now(IST).isoformat(timespec="seconds")
             range_cache[cache_key] = (time.monotonic(), snap)
@@ -392,6 +467,269 @@ async def get_snapshot(index: str = "ALL", range: str = "today") -> Dict[str, An
     return combined_snapshot_payload()
 
 
+def _find_stock_and_sector_snapshot(symbol: str) -> tuple[Optional[Dict[str, Any]], Optional[Dict[str, Any]]]:
+    for key in ["NIFTY 50", *[cfg["key"] for cfg in INDICES_CONFIG if cfg["key"] != "NIFTY 50"]]:
+        snap = index_snapshots.get(key) or {}
+        stock_row = next((s for s in (snap.get("stocks") or []) if str(s.get("symbol", "")).upper() == symbol), None)
+        if stock_row:
+            sec_name = stock_row.get("sector")
+            sec_row = next((sec for sec in (snap.get("all_sectors") or []) if sec.get("name") == sec_name), None)
+            return stock_row, sec_row
+    return None, None
+
+
+def _resolve_sector_for_symbol(symbol: str) -> str:
+    for cfg in INDICES_CONFIG:
+        if symbol in cfg["sectors"]:
+            return str(cfg["sectors"][symbol])
+    return SECTOR_MAP.get(symbol, "OTHER")
+
+
+async def _get_cached_daily_and_nifty(
+    symbol: str,
+    include_intraday: bool = True,
+) -> tuple[Optional[List[Dict[str, Any]]], Optional[List[Dict[str, Any]]], Optional[List[Dict[str, Any]]]]:
+    now_mono = time.monotonic()
+    cached_daily = daily_chart_cache.get(symbol)
+    daily_fresh = cached_daily[1] if cached_daily and (now_mono - cached_daily[0]) < 300 else None
+
+    cached_nifty = daily_chart_cache.get("^NSEI")
+    nifty_fresh = cached_nifty[1] if cached_nifty and (now_mono - cached_nifty[0]) < 300 else None
+
+    tasks: Dict[str, Any] = {}
+    if include_intraday:
+        tasks["intraday"] = yahoo.fetch_intraday_chart(symbol)
+    if daily_fresh is None:
+        tasks["daily"] = yahoo.fetch_daily_chart(symbol, yahoo_range="2y")
+    if nifty_fresh is None:
+        tasks["nifty"] = yahoo.fetch_index_daily_chart("^NSEI", yahoo_range="2y")
+
+    results: Dict[str, Any] = {}
+    if tasks:
+        keys = list(tasks.keys())
+        fetched = await asyncio.gather(*(tasks[k] for k in keys), return_exceptions=True)
+        for k, val in zip(keys, fetched):
+            results[k] = None if isinstance(val, Exception) else val
+
+    candles = results.get("intraday") if include_intraday else None
+    daily_raw = daily_fresh if daily_fresh is not None else results.get("daily")
+    if daily_fresh is None and daily_raw:
+        daily_chart_cache[symbol] = (time.monotonic(), daily_raw)
+
+    nifty_raw = nifty_fresh if nifty_fresh is not None else results.get("nifty")
+    if nifty_fresh is None and nifty_raw:
+        daily_chart_cache["^NSEI"] = (time.monotonic(), nifty_raw)
+
+    return candles, daily_raw, nifty_raw
+
+
+def _resolve_intraday_yahoo_range(req_range: str, req_interval: str) -> tuple[str, str]:
+    """Map requested (range, interval) into safe Yahoo Finance intraday limits."""
+    if req_interval == "1m":
+        return "7d", "1w"
+    if req_interval in ("5m", "15m"):
+        if req_range == "1w":
+            return "7d", "1w"
+        return "1mo", "1m"
+    # 1h supports up to 1y cleanly
+    hourly_map = {"1w": "7d", "3m": "3mo", "6m": "6mo", "1y": "1y"}
+    return hourly_map[req_range], req_range
+
+
+@app.get("/api/stocks/{symbol}/chart")
+async def get_stock_chart(
+    symbol: str,
+    range: str = "6m",
+    interval: str = "1d",
+) -> Dict[str, Any]:
+    normalized = symbol.strip().upper()
+    known_symbols = {stock for cfg in INDICES_CONFIG for stock in cfg["sectors"]}
+    if normalized not in known_symbols:
+        raise HTTPException(status_code=404, detail="Stock is not part of a supported index.")
+
+    norm_range = range.strip().lower()
+    norm_interval = interval.strip().lower()
+    if norm_range not in CHART_DAILY_SLICES:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported range '{range}'. Allowed: {', '.join(CHART_DAILY_SLICES.keys())}.",
+        )
+    if norm_interval not in ALLOWED_CHART_INTERVALS:
+        raise HTTPException(
+            status_code=422,
+            detail=f"Unsupported interval '{interval}'. Allowed: {', '.join(ALLOWED_CHART_INTERVALS)}.",
+        )
+
+    if norm_interval == "1d":
+        effective_range = norm_range
+        _, daily_raw, nifty_raw = await _get_cached_daily_and_nifty(normalized, include_intraday=False)
+        ordered_daily = normalize_daily_candles(daily_raw) if daily_raw else []
+        candles = ordered_daily[-CHART_DAILY_SLICES[norm_range]:] if ordered_daily else []
+        latest_day_intraday = None
+    else:
+        yahoo_range, effective_range = _resolve_intraday_yahoo_range(norm_range, norm_interval)
+        now_mono = time.monotonic()
+        cache_key = (normalized, norm_interval, yahoo_range)
+        cached_series = intraday_chart_cache.get(cache_key)
+        series_fresh = cached_series[1] if cached_series and (now_mono - cached_series[0]) < 60 else None
+
+        if series_fresh is not None:
+            _, daily_raw, nifty_raw = await _get_cached_daily_and_nifty(normalized, include_intraday=False)
+            candles = series_fresh
+        else:
+            daily_task = _get_cached_daily_and_nifty(normalized, include_intraday=False)
+            series_task = yahoo.fetch_chart_series(normalized, interval=norm_interval, yahoo_range=yahoo_range)
+            daily_res, series_res = await asyncio.gather(daily_task, series_task, return_exceptions=True)
+            if isinstance(daily_res, Exception):
+                daily_raw, nifty_raw = None, None
+            else:
+                _, daily_raw, nifty_raw = daily_res
+            candles = None if isinstance(series_res, Exception) else series_res
+            if candles:
+                intraday_chart_cache[cache_key] = (time.monotonic(), candles)
+
+        ordered_daily = normalize_daily_candles(daily_raw) if daily_raw else []
+        latest_day_intraday = None
+        if candles:
+            last_day = datetime.fromtimestamp(int(candles[-1]["time"]), tz=IST).date()
+            latest_day_intraday = [
+                bar for bar in candles
+                if datetime.fromtimestamp(int(bar["time"]), tz=IST).date() == last_day
+            ]
+
+    if not candles and not daily_raw:
+        raise HTTPException(status_code=502, detail="Chart data is unavailable for this stock.")
+
+    stock_snap, _ = _find_stock_and_sector_snapshot(normalized)
+    live_price = float(stock_snap["price"]) if stock_snap and stock_snap.get("price") else None
+
+    display_daily = ordered_daily[-252:] if ordered_daily else []
+    moving_averages = (
+        compute_moving_averages(ordered_daily, display_count=252)
+        if ordered_daily
+        else {"ma20": [], "ma50": [], "ma200": [], "latest": {"ma20": None, "ma50": None, "ma200": None}}
+    )
+    support_zones = (
+        compute_support_zones(ordered_daily, lookback=252, max_zones=3)
+        if ordered_daily
+        else []
+    )
+    resistance_zones = (
+        compute_resistance_zones(ordered_daily, lookback=252, max_zones=2)
+        if ordered_daily
+        else []
+    )
+    technical_summary = compute_technical_summary(
+        ordered_daily,
+        nifty_daily_candles=nifty_raw,
+        intraday_candles=latest_day_intraday,
+        current_price=live_price,
+    )
+
+    return {
+        "symbol": normalized,
+        "interval": norm_interval,
+        "chart_range": norm_range,
+        "effective_range": effective_range,
+        "source": "Yahoo Finance",
+        "candles": candles or [],
+        "daily_candles": display_daily,
+        "moving_averages": moving_averages,
+        "support_zones": support_zones,
+        "resistance_zones": resistance_zones,
+        "technical_summary": technical_summary,
+    }
+
+
+@app.get("/api/stocks/{symbol}/analysis")
+async def get_stock_analysis(symbol: str) -> Dict[str, Any]:
+    global participant_oi_cache
+    normalized = symbol.strip().upper()
+    known_symbols = {stock for cfg in INDICES_CONFIG for stock in cfg["sectors"]}
+    if normalized not in known_symbols:
+        raise HTTPException(status_code=404, detail="Stock is not part of a supported index.")
+
+    now_mono = time.monotonic()
+    cached_fund = fundamentals_cache.get(normalized)
+    fund_fresh = cached_fund[1] if cached_fund and (now_mono - cached_fund[0]) < 1800 else None
+    has_fund_cache = cached_fund is not None and (now_mono - cached_fund[0]) < 1800
+
+    cached_nse = nse_stock_info_cache.get(normalized)
+    nse_fresh = cached_nse[1] if cached_nse and (now_mono - cached_nse[0]) < 300 else None
+    has_nse_cache = cached_nse is not None and (now_mono - cached_nse[0]) < 300
+
+    has_poi_cache = participant_oi_cache is not None and (now_mono - participant_oi_cache[0]) < 1800
+    poi_fresh = participant_oi_cache[1] if has_poi_cache and participant_oi_cache else None
+
+    async def _noop(val: Any) -> Any:
+        return val
+
+    chart_res, fund_res, nse_res, poi_res = await asyncio.gather(
+        _get_cached_daily_and_nifty(normalized, include_intraday=True),
+        _noop(fund_fresh) if has_fund_cache else yahoo.fetch_stock_fundamentals(normalized),
+        _noop(nse_fresh) if has_nse_cache else nse.fetch_stock_trade_and_corp_info(normalized),
+        _noop(poi_fresh) if has_poi_cache else nse.fetch_latest_participant_oi_summary(),
+        return_exceptions=True,
+    )
+
+    if isinstance(chart_res, Exception):
+        candles, daily_raw, nifty_raw = None, None, None
+    else:
+        candles, daily_raw, nifty_raw = chart_res
+
+    fundamentals = None if isinstance(fund_res, Exception) else fund_res
+    if not has_fund_cache and not isinstance(fund_res, Exception):
+        fundamentals_cache[normalized] = (time.monotonic(), fundamentals)
+
+    nse_info = {} if isinstance(nse_res, Exception) or not isinstance(nse_res, dict) else nse_res
+    if not has_nse_cache and not isinstance(nse_res, Exception):
+        nse_stock_info_cache[normalized] = (time.monotonic(), nse_info)
+
+    poi_summary = None if isinstance(poi_res, Exception) else poi_res
+    if not has_poi_cache and not isinstance(poi_res, Exception):
+        participant_oi_cache = (time.monotonic(), poi_summary)
+
+    ordered_daily = normalize_daily_candles(daily_raw) if daily_raw else []
+    stock_snap, sector_snap = _find_stock_and_sector_snapshot(normalized)
+    if not stock_snap:
+        last_close = float(ordered_daily[-1]["close"]) if ordered_daily else 0.0
+        prev_close = float(ordered_daily[-2]["close"]) if len(ordered_daily) >= 2 else last_close
+        w52_bars = ordered_daily[-252:] if ordered_daily else []
+        stock_snap = {
+            "symbol": normalized,
+            "sector": _resolve_sector_for_symbol(normalized),
+            "price": last_close,
+            "prev_close": prev_close,
+            "w52_high": max((float(b["high"]) for b in w52_bars), default=last_close),
+            "w52_low": min((float(b["low"]) for b in w52_bars), default=last_close),
+            "mfm": 0.0,
+            "est_flow_cr": 0.0,
+        }
+
+    live_price = float(stock_snap.get("price") or 0.0) or None
+    support_zones = compute_support_zones(ordered_daily, lookback=252, max_zones=3) if ordered_daily else []
+    resistance_zones = compute_resistance_zones(ordered_daily, lookback=252, max_zones=2) if ordered_daily else []
+    technical_summary = compute_technical_summary(
+        ordered_daily,
+        nifty_daily_candles=nifty_raw,
+        intraday_candles=candles,
+        current_price=live_price,
+    )
+
+    return build_stock_analysis(
+        symbol=normalized,
+        stock_snapshot=stock_snap,
+        technical_summary=technical_summary,
+        support_zones=support_zones,
+        resistance_zones=resistance_zones,
+        fundamentals=fundamentals,
+        nse_info=nse_info,
+        sector_snapshot=sector_snap,
+        institutional_summary=latest_institutional,
+        participant_oi_summary=poi_summary,
+    )
+
+
 @app.get("/api/institutional/summary")
 async def get_institutional_summary(refresh: bool = False) -> Dict[str, Any]:
     if refresh:
@@ -405,10 +743,14 @@ async def get_institutional_summary(refresh: bool = False) -> Dict[str, Any]:
 
 
 @app.post("/api/institutional/fii-dii")
-async def upsert_fii_dii_day(entry: FiiDiiEntryRequest) -> Dict[str, Any]:
+async def upsert_fii_dii_day(
+    entry: FiiDiiEntryRequest,
+    authorization: str | None = Header(default=None),
+) -> Dict[str, Any]:
     global latest_institutional
+    _authorize_fii_dii_write(authorization)
     hist = _upsert_fii_dii_entry(
-        date_str=entry.date,
+        date_str=entry.date.isoformat(),
         fii_buy=entry.fii_buy,
         fii_sell=entry.fii_sell,
         dii_buy=entry.dii_buy,
@@ -425,9 +767,16 @@ async def upsert_fii_dii_day(entry: FiiDiiEntryRequest) -> Dict[str, Any]:
 
 
 @app.delete("/api/institutional/fii-dii/{date_str}")
-async def delete_fii_dii_day(date_str: str) -> Dict[str, Any]:
+async def delete_fii_dii_day(
+    date_str: str,
+    authorization: str | None = Header(default=None),
+) -> Dict[str, Any]:
     global latest_institutional
-    iso = _normalize_date(date_str)
+    _authorize_fii_dii_write(authorization)
+    try:
+        iso = _normalize_date(date_str)
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
     rows = [r for r in _load_fii_dii_history() if r.get("date") != iso]
     hist = _save_fii_dii_history(rows)
     latest_institutional = {

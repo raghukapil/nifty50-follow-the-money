@@ -115,6 +115,7 @@ def build_flow_snapshot(
             "prev_close": round(idx_prev, 2),
             "change": round(idx_change, 2),
             "change_pct": round(idx_pct, 2),
+            "change_pct_source": "provider",
         }
 
     stocks = [
