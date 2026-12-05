@@ -361,8 +361,8 @@ def build_stock_analysis(
 
     promoter_pct = nse.get("promoter_pct") if nse.get("promoter_pct") is not None else fund.get("insider_pct")
     pledge_pct = nse.get("pledge_pct")
-    fii_pct = nse.get("fii_pct")
-    dii_pct = nse.get("dii_pct")
+    fii_pct = nse.get("fii_pct") if nse.get("fii_pct") is not None else fund.get("fii_pct")
+    dii_pct = nse.get("dii_pct") if nse.get("dii_pct") is not None else fund.get("dii_pct")
     inst_pct = fund.get("institution_pct")
     delivery_pct = nse.get("delivery_pct")
     gov_alerts = nse.get("governance_alerts") or []

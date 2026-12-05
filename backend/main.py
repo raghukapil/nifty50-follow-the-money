@@ -695,7 +695,7 @@ async def get_stock_analysis(symbol: str) -> Dict[str, Any]:
     now_mono = time.monotonic()
     cached_fund = fundamentals_cache.get(normalized)
     fund_fresh = cached_fund[1] if cached_fund and (now_mono - cached_fund[0]) < 1800 else None
-    has_fund_cache = cached_fund is not None and (now_mono - cached_fund[0]) < 1800
+    has_fund_cache = fund_fresh is not None
 
     cached_nse = nse_stock_info_cache.get(normalized)
     nse_fresh = cached_nse[1] if cached_nse and (now_mono - cached_nse[0]) < 300 else None
@@ -720,9 +720,11 @@ async def get_stock_analysis(symbol: str) -> Dict[str, Any]:
     else:
         candles, daily_raw, nifty_raw = chart_res
 
-    fundamentals = None if isinstance(fund_res, Exception) else fund_res
-    if not has_fund_cache and not isinstance(fund_res, Exception):
+    fundamentals = None if isinstance(fund_res, Exception) else (fund_res or None)
+    if not has_fund_cache and not isinstance(fund_res, Exception) and fundamentals:
         fundamentals_cache[normalized] = (time.monotonic(), fundamentals)
+    elif not has_fund_cache and fundamentals is None:
+        fundamentals_cache.pop(normalized, None)
 
     nse_info = {} if isinstance(nse_res, Exception) or not isinstance(nse_res, dict) else nse_res
     if not has_nse_cache and not isinstance(nse_res, Exception):
