@@ -44,6 +44,7 @@ export interface IndexQuote {
 export interface FlowSnapshot {
   market_status: string;
   source?: string;
+  range?: string;
   updated_at_ist?: string;
   error?: string;
   index?: IndexQuote | null;

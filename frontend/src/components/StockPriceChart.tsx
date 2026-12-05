@@ -10,7 +10,7 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import type { StockChartData } from "../types";
+import type { ChartCandle, MovingAveragePoint, StockChartData } from "../types";
 import { formatPrice } from "../utils/format";
 import { SupportZonesPrimitive, type SupportZoneTheme } from "./supportZonesPrimitive";
 
@@ -55,14 +55,48 @@ interface ChartRefs {
 
 const API_BASE = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/+$/, "");
 
+const IST_DATE_FMT = new Intl.DateTimeFormat("en-CA", {
+  timeZone: "Asia/Kolkata",
+  year: "numeric",
+  month: "2-digit",
+  day: "2-digit",
+});
+
+const MONTH_INDEX: Record<string, string> = {
+  jan: "01",
+  feb: "02",
+  mar: "03",
+  apr: "04",
+  may: "05",
+  jun: "06",
+  jul: "07",
+  aug: "08",
+  sep: "09",
+  oct: "10",
+  nov: "11",
+  dec: "12",
+};
+
 function parseDealDateIso(deal: Record<string, unknown>): string | null {
   const raw = deal.date ?? deal.tradeDate ?? deal.trade_date;
   if (typeof raw !== "string" || !raw.trim()) return null;
   const trimmed = raw.trim();
   if (/^\d{4}-\d{2}-\d{2}$/.test(trimmed)) return trimmed;
+
+  const dmyText = /^(\d{1,2})[-/\s]([A-Za-z]{3,9})[-/\s](\d{4})$/.exec(trimmed);
+  if (dmyText) {
+    const mon = MONTH_INDEX[dmyText[2].slice(0, 3).toLowerCase()];
+    if (mon) return `${dmyText[3]}-${mon}-${dmyText[1].padStart(2, "0")}`;
+  }
+
+  const dmyNum = /^(\d{1,2})[/-](\d{1,2})[/-](\d{4})$/.exec(trimmed);
+  if (dmyNum) {
+    return `${dmyNum[3]}-${dmyNum[2].padStart(2, "0")}-${dmyNum[1].padStart(2, "0")}`;
+  }
+
   const parsed = new Date(trimmed);
   if (Number.isNaN(parsed.getTime())) return null;
-  return parsed.toISOString().slice(0, 10);
+  return IST_DATE_FMT.format(parsed);
 }
 
 function dealSide(deal: Record<string, unknown>): "BUY" | "SELL" {
@@ -71,7 +105,43 @@ function dealSide(deal: Record<string, unknown>): "BUY" | "SELL" {
 }
 
 function candleDateIso(unixSeconds: number): string {
-  return new Date(unixSeconds * 1000).toISOString().slice(0, 10);
+  return IST_DATE_FMT.format(new Date(unixSeconds * 1000));
+}
+
+function sanitizeCandles(candles: ChartCandle[]): ChartCandle[] {
+  const byTime = new Map<number, ChartCandle>();
+  for (const c of candles) {
+    if (
+      !Number.isFinite(c.time) ||
+      !Number.isFinite(c.open) ||
+      !Number.isFinite(c.high) ||
+      !Number.isFinite(c.low) ||
+      !Number.isFinite(c.close)
+    ) {
+      continue;
+    }
+    byTime.set(c.time, {
+      time: c.time,
+      open: c.open,
+      high: c.high,
+      low: c.low,
+      close: c.close,
+      volume: Number.isFinite(c.volume) ? c.volume : 0,
+    });
+  }
+  return Array.from(byTime.values()).sort((a, b) => a.time - b.time);
+}
+
+function sanitizeMaPoints(points: MovingAveragePoint[] | undefined, startTime: number): Array<{ time: UTCTimestamp; value: number }> {
+  if (!points?.length) return [];
+  const byTime = new Map<number, number>();
+  for (const pt of points) {
+    if (!Number.isFinite(pt.time) || !Number.isFinite(pt.value) || pt.time < startTime) continue;
+    byTime.set(pt.time, pt.value);
+  }
+  return Array.from(byTime.entries())
+    .sort((a, b) => a[0] - b[0])
+    .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
 }
 
 function getChartPalette() {
@@ -150,8 +220,12 @@ export default function StockPriceChart({
   });
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [chartData, setChartData] = useState<StockChartData | null>(null);
   const [attempt, setAttempt] = useState(0);
+  const [colorSchemeNonce, setColorSchemeNonce] = useState(0);
+  const onChartDataLoadedRef = useRef(onChartDataLoaded);
+  onChartDataLoadedRef.current = onChartDataLoaded;
   const [overlays, setOverlays] = useState<OverlayVisibility>({
     ma20: true,
     ma50: true,
@@ -163,18 +237,27 @@ export default function StockPriceChart({
   });
 
   useEffect(() => {
+    const mq = window.matchMedia?.("(prefers-color-scheme: light)");
+    if (!mq) return;
+    const onChange = () => setColorSchemeNonce((n) => n + 1);
+    mq.addEventListener("change", onChange);
+    return () => mq.removeEventListener("change", onChange);
+  }, []);
+
+  useEffect(() => {
     let active = true;
     const controller = new AbortController();
     setStatus("loading");
+    setErrorMessage(null);
     setChartData(null);
-    onChartDataLoaded?.(null);
+    onChartDataLoadedRef.current?.(null);
 
     const url = `${API_BASE}/api/stocks/${encodeURIComponent(symbol)}/chart?range=${encodeURIComponent(timeframe)}&interval=${encodeURIComponent(barInterval)}`;
     fetch(url, { signal: controller.signal })
       .then(async (response) => {
         if (!response.ok) {
           const detail = await response.json().catch(() => null);
-          throw new Error(detail?.detail || "Chart data is unavailable.");
+          throw new Error(detail?.detail || `Chart data is unavailable (${response.status}).`);
         }
         return response.json() as Promise<StockChartData>;
       })
@@ -183,15 +266,19 @@ export default function StockPriceChart({
         const hasDaily = Boolean(data.daily_candles?.length);
         const hasCandles = Boolean(data.candles?.length);
         if (!hasDaily && !hasCandles) {
+          setErrorMessage("No price history returned for this symbol.");
           setStatus("error");
           return;
         }
         setChartData(data);
-        onChartDataLoaded?.(data);
+        onChartDataLoadedRef.current?.(data);
         setStatus("ready");
       })
-      .catch(() => {
-        if (active && !controller.signal.aborted) setStatus("error");
+      .catch((err: unknown) => {
+        if (active && !controller.signal.aborted) {
+          setErrorMessage(err instanceof Error ? err.message : "Price chart data is unavailable right now.");
+          setStatus("error");
+        }
       });
 
     return () => {
@@ -202,9 +289,9 @@ export default function StockPriceChart({
 
   const activeCandles = useMemo(() => {
     if (!chartData) return [];
-    if (chartData.candles?.length) return chartData.candles;
+    if (chartData.candles?.length) return sanitizeCandles(chartData.candles);
     if (barInterval === "1d") {
-      const daily = chartData.daily_candles || [];
+      const daily = sanitizeCandles(chartData.daily_candles || []);
       if (timeframe === "1w") return daily.slice(-7);
       if (timeframe === "3m") return daily.slice(-63);
       if (timeframe === "6m") return daily.slice(-126);
@@ -243,7 +330,7 @@ export default function StockPriceChart({
     }
     markers.sort((a, b) => Number(a.time) - Number(b.time));
     return markers;
-  }, [activeCandles, barInterval, bulkDeals, blockDeals]);
+  }, [activeCandles, barInterval, bulkDeals, blockDeals, colorSchemeNonce]);
 
   useEffect(() => {
     const host = hostRef.current;
@@ -348,11 +435,7 @@ export default function StockPriceChart({
         title: "20D",
         visible: overlays.ma20,
       });
-      ma20Series.setData(
-        (ma?.ma20 || [])
-          .filter((pt) => pt.time >= startTime)
-          .map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })),
-      );
+      ma20Series.setData(sanitizeMaPoints(ma?.ma20, startTime));
 
       ma50Series = chart.addLineSeries({
         color: palette.ma50Color,
@@ -362,11 +445,7 @@ export default function StockPriceChart({
         title: "50D",
         visible: overlays.ma50,
       });
-      ma50Series.setData(
-        (ma?.ma50 || [])
-          .filter((pt) => pt.time >= startTime)
-          .map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })),
-      );
+      ma50Series.setData(sanitizeMaPoints(ma?.ma50, startTime));
 
       ma200Series = chart.addLineSeries({
         color: palette.ma200Color,
@@ -376,11 +455,7 @@ export default function StockPriceChart({
         title: "200D",
         visible: overlays.ma200,
       });
-      ma200Series.setData(
-        (ma?.ma200 || [])
-          .filter((pt) => pt.time >= startTime)
-          .map((pt) => ({ time: pt.time as UTCTimestamp, value: pt.value })),
-      );
+      ma200Series.setData(sanitizeMaPoints(ma?.ma200, startTime));
     } else {
       const latest = chartData.moving_averages?.latest;
       const specs = [
@@ -389,7 +464,7 @@ export default function StockPriceChart({
         { value: latest?.ma200, color: palette.ma200Color, title: "200 DMA", visible: overlays.ma200 },
       ];
       for (const spec of specs) {
-        if (spec.visible && spec.value !== null && spec.value !== undefined) {
+        if (spec.visible && spec.value != null && Number.isFinite(spec.value)) {
           intradayMaLines.push(
             candleSeries.createPriceLine({
               price: spec.value,
@@ -406,7 +481,7 @@ export default function StockPriceChart({
 
     const levelLines: IPriceLine[] = [];
     if (overlays.levels) {
-      if (fairValue != null && fairValue > 0) {
+      if (fairValue != null && Number.isFinite(fairValue) && fairValue > 0) {
         levelLines.push(
           candleSeries.createPriceLine({
             price: fairValue,
@@ -418,7 +493,7 @@ export default function StockPriceChart({
           }),
         );
       }
-      if (hardStop != null && hardStop > 0) {
+      if (hardStop != null && Number.isFinite(hardStop) && hardStop > 0) {
         levelLines.push(
           candleSeries.createPriceLine({
             price: hardStop,
@@ -448,11 +523,11 @@ export default function StockPriceChart({
     chart.timeScale().fitContent();
 
     const resizeObserver = new ResizeObserver(([entry]) => {
-      if (entry) {
-        chart.applyOptions({
-          width: Math.floor(entry.contentRect.width),
-          height: Math.floor(entry.contentRect.height),
-        });
+      if (!entry) return;
+      const width = Math.floor(entry.contentRect.width);
+      const height = Math.floor(entry.contentRect.height);
+      if (width > 0 && height > 0) {
+        chart.applyOptions({ width, height });
       }
     });
     resizeObserver.observe(host);
@@ -471,20 +546,22 @@ export default function StockPriceChart({
         levelLines: [],
       };
     };
-  }, [chartData, status, timeframe, barInterval, activeCandles]);
+  }, [chartData, status, timeframe, barInterval, activeCandles, colorSchemeNonce]);
 
   // Toggle overlays & advisory price lines smoothly without resetting zoom/pan
   useEffect(() => {
     const refs = chartRefs.current;
     if (!chartData) return;
 
+    const palette = getChartPalette();
+
     refs.ma20Series?.applyOptions({ visible: overlays.ma20 });
     refs.ma50Series?.applyOptions({ visible: overlays.ma50 });
     refs.ma200Series?.applyOptions({ visible: overlays.ma200 });
+    refs.supportPrimitive?.setTheme(palette.supportTheme);
+    refs.resistancePrimitive?.setTheme(palette.resistanceTheme);
     refs.supportPrimitive?.setZones(overlays.support ? chartData.support_zones || [] : []);
     refs.resistancePrimitive?.setZones(overlays.resistance ? chartData.resistance_zones || [] : []);
-
-    const palette = getChartPalette();
 
     if (barInterval !== "1d" && refs.candleSeries) {
       for (const line of refs.intradayMaLines) {
@@ -498,7 +575,7 @@ export default function StockPriceChart({
         { value: latest?.ma200, color: palette.ma200Color, title: "200 DMA", visible: overlays.ma200 },
       ];
       for (const spec of specs) {
-        if (spec.visible && spec.value !== null && spec.value !== undefined) {
+        if (spec.visible && spec.value != null && Number.isFinite(spec.value)) {
           refs.intradayMaLines.push(
             refs.candleSeries.createPriceLine({
               price: spec.value,
@@ -519,7 +596,7 @@ export default function StockPriceChart({
       }
       refs.levelLines = [];
       if (overlays.levels) {
-        if (fairValue != null && fairValue > 0) {
+        if (fairValue != null && Number.isFinite(fairValue) && fairValue > 0) {
           refs.levelLines.push(
             refs.candleSeries.createPriceLine({
               price: fairValue,
@@ -531,7 +608,7 @@ export default function StockPriceChart({
             }),
           );
         }
-        if (hardStop != null && hardStop > 0) {
+        if (hardStop != null && Number.isFinite(hardStop) && hardStop > 0) {
           refs.levelLines.push(
             refs.candleSeries.createPriceLine({
               price: hardStop,
@@ -546,13 +623,15 @@ export default function StockPriceChart({
       }
       refs.candleSeries.setMarkers(overlays.events ? dealMarkers : []);
     }
-  }, [overlays, chartData, barInterval, fairValue, hardStop, dealMarkers]);
+  }, [overlays, chartData, barInterval, fairValue, hardStop, dealMarkers, colorSchemeNonce]);
 
   const latestMa = chartData?.moving_averages?.latest;
   const supportCount = chartData?.support_zones?.length || 0;
   const resistanceCount = chartData?.resistance_zones?.length || 0;
   const dealCount = bulkDeals.length + blockDeals.length;
-  const hasLevels = (fairValue != null && fairValue > 0) || (hardStop != null && hardStop > 0);
+  const hasLevels =
+    (fairValue != null && Number.isFinite(fairValue) && fairValue > 0) ||
+    (hardStop != null && Number.isFinite(hardStop) && hardStop > 0);
   const intradayEmpty = status === "ready" && barInterval !== "1d" && !activeCandles.length;
 
   const toggleOverlay = (key: keyof OverlayVisibility) => {
@@ -635,7 +714,7 @@ export default function StockPriceChart({
 
       <div className="stock-price-chart-shell" aria-label={`${symbol} price chart`}>
         <div ref={hostRef} className="stock-price-chart-host" />
-        {overlays.events && (daysToEarnings != null || dealCount > 0) && status === "ready" && (
+        {overlays.events && (daysToEarnings != null || dealCount > 0) && status === "ready" && !intradayEmpty && (
           <div className="stock-chart-events-chip" aria-label="Upcoming events and institutional deals">
             {daysToEarnings != null && (
               <span>
@@ -657,7 +736,7 @@ export default function StockPriceChart({
           >
             {status === "error" ? (
               <>
-                <span>Price chart data is unavailable right now.</span>
+                <span>{errorMessage || "Price chart data is unavailable right now."}</span>
                 <button type="button" onClick={() => setAttempt((value) => value + 1)}>Try again</button>
               </>
             ) : intradayEmpty ? (

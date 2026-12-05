@@ -432,6 +432,144 @@ def test_main_endpoints_contract():
         main.yahoo.fetch_intraday_chart = orig_intraday
 
 
+def test_cors_headers_for_render_and_trailing_slash_env():
+    import os
+    import time
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    import main
+
+    client = TestClient(main.app)
+    render_origin = "https://nifty50-follow-the-money-1.onrender.com"
+
+    # Preflight OPTIONS and GET for Render frontend origin on snapshot and stock popup endpoints
+    for path in (
+        "/api/snapshot",
+        "/api/stocks/RELIANCE/analysis",
+        "/api/stocks/RELIANCE/chart?range=6m&interval=1d",
+    ):
+        preflight = client.options(
+            path,
+            headers={
+                "Origin": render_origin,
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert preflight.status_code == 200, f"Preflight failed for {path}: {preflight.text}"
+        assert preflight.headers.get("access-control-allow-origin") == render_origin
+
+    snap_resp = client.get("/api/snapshot", headers={"Origin": render_origin})
+    assert snap_resp.status_code == 200
+    assert snap_resp.headers.get("access-control-allow-origin") == render_origin
+
+    # Seed caches for GET stock popup endpoints so no live network call is made
+    daily = [
+        {
+            "time": 1700000000 + i * 86400,
+            "open": 1200.0 + i,
+            "high": 1208.0 + i,
+            "low": 1195.0 + i,
+            "close": 1203.0 + i,
+            "volume": 1000000,
+        }
+        for i in range(60)
+    ]
+    main.daily_chart_cache["ICICIBANK"] = (time.monotonic(), daily)
+    main.daily_chart_cache["^NSEI"] = (time.monotonic(), daily)
+    main.fundamentals_cache["ICICIBANK"] = (time.monotonic(), _strong_fundamentals(1262.0))
+    main.nse_stock_info_cache["ICICIBANK"] = (time.monotonic(), {"delivery_pct": 55.0, "pledge_pct": 0.0, "governance_alerts": []})
+    main.participant_oi_cache = (time.monotonic(), {"fii_fut_long_pct": 51.0})
+
+    orig_intraday = main.yahoo.fetch_intraday_chart
+
+    async def _fake_intraday(_sym: str):
+        return [{"time": daily[-1]["time"], "open": 1258.0, "high": 1265.0, "low": 1255.0, "close": 1262.0, "volume": 400000}]
+
+    main.yahoo.fetch_intraday_chart = _fake_intraday
+    try:
+        chart_resp = client.get(
+            "/api/stocks/ICICIBANK/chart?range=6m&interval=1d",
+            headers={"Origin": render_origin},
+        )
+        assert chart_resp.status_code == 200
+        assert chart_resp.headers.get("access-control-allow-origin") == render_origin
+
+        analysis_resp = client.get(
+            "/api/stocks/ICICIBANK/analysis",
+            headers={"Origin": render_origin},
+        )
+        assert analysis_resp.status_code == 200
+        assert analysis_resp.headers.get("access-control-allow-origin") == render_origin
+    finally:
+        main.yahoo.fetch_intraday_chart = orig_intraday
+
+    # Localhost remains allowed, and untrusted origins are rejected
+    local_resp = client.get("/api/snapshot", headers={"Origin": "http://localhost:5173"})
+    assert local_resp.status_code == 200
+    assert local_resp.headers.get("access-control-allow-origin") == "http://localhost:5173"
+
+    evil_origin = "https://nifty50-follow-the-money-1.onrender.com.evil.com"
+    evil_get = client.get("/api/snapshot", headers={"Origin": evil_origin})
+    assert evil_get.status_code == 200
+    assert evil_get.headers.get("access-control-allow-origin") is None
+    evil_opt = client.options(
+        "/api/snapshot",
+        headers={"Origin": evil_origin, "Access-Control-Request-Method": "GET"},
+    )
+    assert evil_opt.status_code == 400
+    assert evil_opt.headers.get("access-control-allow-origin") is None
+
+    # Trailing-slash & whitespace stripping via CORS_ALLOWED_ORIGINS env var
+    prev_origins = os.environ.get("CORS_ALLOWED_ORIGINS")
+    prev_regex = os.environ.get("CORS_ALLOWED_ORIGIN_REGEX")
+    try:
+        os.environ["CORS_ALLOWED_ORIGINS"] = " https://custom-ui.example.com/ , http://localhost:5173/// , "
+        os.environ["CORS_ALLOWED_ORIGIN_REGEX"] = ""
+
+        custom_app = FastAPI()
+        origins, regex = main.configure_cors(custom_app)
+        assert origins == ["https://custom-ui.example.com", "http://localhost:5173"]
+        assert regex is None
+
+        @custom_app.get("/api/ping")
+        def _ping():
+            return {"ok": True}
+
+        custom_client = TestClient(custom_app)
+        opt_custom = custom_client.options(
+            "/api/ping",
+            headers={
+                "Origin": "https://custom-ui.example.com",
+                "Access-Control-Request-Method": "GET",
+            },
+        )
+        assert opt_custom.status_code == 200
+        assert opt_custom.headers.get("access-control-allow-origin") == "https://custom-ui.example.com"
+
+        get_custom = custom_client.get(
+            "/api/ping",
+            headers={"Origin": "https://custom-ui.example.com"},
+        )
+        assert get_custom.status_code == 200
+        assert get_custom.headers.get("access-control-allow-origin") == "https://custom-ui.example.com"
+
+        # With regex explicitly cleared, Render origin is not matched unless listed
+        get_render_disabled = custom_client.get(
+            "/api/ping",
+            headers={"Origin": render_origin},
+        )
+        assert get_render_disabled.headers.get("access-control-allow-origin") is None
+    finally:
+        if prev_origins is None:
+            os.environ.pop("CORS_ALLOWED_ORIGINS", None)
+        else:
+            os.environ["CORS_ALLOWED_ORIGINS"] = prev_origins
+        if prev_regex is None:
+            os.environ.pop("CORS_ALLOWED_ORIGIN_REGEX", None)
+        else:
+            os.environ["CORS_ALLOWED_ORIGIN_REGEX"] = prev_regex
+
+
 if __name__ == "__main__":
     test_invest_verdict()
     test_hold_and_average_verdict()
@@ -442,4 +580,5 @@ if __name__ == "__main__":
     test_bank_financials_sector_mode()
     test_yahoo_and_nse_parsers()
     test_main_endpoints_contract()
+    test_cors_headers_for_render_and_trailing_slash_env()
     print("ALL STOCK ADVISOR TESTS PASSED")

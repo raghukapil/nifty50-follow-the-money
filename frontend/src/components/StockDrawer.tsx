@@ -13,6 +13,7 @@ interface StockDrawerProps {
   stock: StockFlow | null;
   quoteSource?: string;
   quoteUpdatedAt?: string;
+  timeframeLabel?: string;
   onClose: () => void;
 }
 
@@ -109,6 +110,9 @@ function ValuationFootballField({
   const span = Math.max(maxVal - minVal, 1);
   const pos = (v: number) => Math.min(100, Math.max(0, ((v - minVal) / span) * 100));
 
+  const bandMin = bear != null && bull != null ? Math.min(bear, bull) : bear;
+  const bandMax = bear != null && bull != null ? Math.max(bear, bull) : bull;
+
   return (
     <div className="valuation-football-field">
       <div className="valuation-ff-head">
@@ -120,10 +124,10 @@ function ValuationFootballField({
         )}
       </div>
       <div className="valuation-ff-track">
-        {bear != null && bull != null && (
+        {bandMin != null && bandMax != null && (
           <div
             className="valuation-ff-band"
-            style={{ left: `${pos(bear)}%`, width: `${Math.max(2, pos(bull) - pos(bear))}%` }}
+            style={{ left: `${pos(bandMin)}%`, width: `${Math.max(2, pos(bandMax) - pos(bandMin))}%` }}
           />
         )}
         {bear != null && (
@@ -149,13 +153,13 @@ function ValuationFootballField({
   );
 }
 
-function MetricCard({ row }: { row: AdvisorMetricRow }) {
+function MetricCard({ row }: { row: AdvisorMetricRow; key?: string }) {
   return (
     <article className="research-metric-card">
       <div className="research-metric-top">
         <span className="research-metric-label">{row.label}</span>
         <div className="research-metric-badges">
-          <span className={`research-source-tag is-${row.source.toLowerCase()}`}>{row.source}</span>
+          <span className={`research-source-tag is-${(row.source || "LIVE").toLowerCase()}`}>{row.source}</span>
           <span className={`research-signal-pill ${signalClass(row.signal)}`}>{row.signal}</span>
         </div>
       </div>
@@ -166,26 +170,30 @@ function MetricCard({ row }: { row: AdvisorMetricRow }) {
   );
 }
 
-export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClose }: StockDrawerProps) {
+export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timeframeLabel = "today", onClose }: StockDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [chartTimeframe, setChartTimeframe] = useState<ChartTimeframe>("6m");
   const [barInterval, setBarInterval] = useState<ChartBarInterval>("1d");
   const [chartData, setChartData] = useState<StockChartData | null>(null);
   const [analysis, setAnalysis] = useState<StockAnalysisData | null>(null);
   const [analysisStatus, setAnalysisStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [analysisAttempt, setAnalysisAttempt] = useState(0);
   const [activeTab, setActiveTab] = useState<ResearchTabKey>("valuation");
 
   useEffect(() => {
     const dialog = dialogRef.current;
-    if (stock && dialog && !dialog.open) dialog.showModal();
+    if (stock && dialog && !dialog.open && dialog.isConnected) dialog.showModal();
     if (!stock && dialog?.open) dialog.close();
   }, [stock]);
 
   useEffect(() => {
     setChartData(null);
     setAnalysis(null);
+    setAnalysisError(null);
     setActiveTab("valuation");
+    setChartTimeframe("6m");
+    setBarInterval("1d");
   }, [stock?.symbol]);
 
   useEffect(() => {
@@ -196,6 +204,7 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
     let active = true;
     const controller = new AbortController();
     setAnalysisStatus("loading");
+    setAnalysisError(null);
 
     fetch(`${API_BASE}/api/stocks/${encodeURIComponent(stock.symbol)}/analysis`, {
       signal: controller.signal,
@@ -203,7 +212,7 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
       .then(async (response) => {
         if (!response.ok) {
           const detail = await response.json().catch(() => null);
-          throw new Error(detail?.detail || "Advisor analysis unavailable.");
+          throw new Error(detail?.detail || `Advisor analysis unavailable (${response.status}).`);
         }
         return response.json() as Promise<StockAnalysisData>;
       })
@@ -212,8 +221,11 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
         setAnalysis(data);
         setAnalysisStatus("ready");
       })
-      .catch(() => {
-        if (active && !controller.signal.aborted) setAnalysisStatus("error");
+      .catch((err: unknown) => {
+        if (active && !controller.signal.aborted) {
+          setAnalysisError(err instanceof Error ? err.message : "Advisor scoring endpoint is unavailable right now.");
+          setAnalysisStatus("error");
+        }
       });
 
     return () => {
@@ -311,7 +323,7 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
         <div className="stock-modal-quote">
           <strong>{formatPrice(stock.price)}</strong>
           <span className={isPositive ? "up" : "dn"}>
-            {changeLabel} ({formatPct(stock.change_pct)}) today
+            {changeLabel} ({formatPct(stock.change_pct)}) {timeframeLabel}
           </span>
         </div>
         <button type="button" className="stock-modal-close" onClick={onClose} aria-label="Close stock details" autoFocus>
@@ -327,7 +339,7 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
           </div>
         ) : analysisStatus === "error" && !analysis ? (
           <div className="stock-verdict-state is-error">
-            <span>Advisor scoring endpoint is unavailable right now — showing live price &amp; chart data below.</span>
+            <span>{analysisError || "Advisor scoring endpoint is unavailable right now"} — showing live price &amp; chart data below.</span>
             <button type="button" onClick={() => setAnalysisAttempt((v) => v + 1)}>Retry analysis</button>
           </div>
         ) : analysis ? (
@@ -372,8 +384,8 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
 
               <div className="verdict-kpi-block">
                 <span className="verdict-kpi-label">Risk &amp; Catalyst</span>
-                <strong className={`verdict-risk-badge is-${analysis.valuation_summary.risk_rating.toLowerCase()}`}>
-                  {analysis.valuation_summary.risk_rating}
+                <strong className={`verdict-risk-badge is-${(analysis.valuation_summary?.risk_rating || "MODERATE").toLowerCase()}`}>
+                  {analysis.valuation_summary?.risk_rating ?? "MODERATE"}
                 </strong>
                 <div className="verdict-kpi-sub">
                   Beta {formatNum(analysis.valuation_summary.beta, 2)} · Earnings{" "}
@@ -427,7 +439,7 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
               </span>
             </div>
             <ul className="playbook-gates-list">
-              {analysis.playbook.averaging.gates.map((gate) => (
+              {(analysis.playbook?.averaging?.gates ?? []).map((gate) => (
                 <li key={gate.id} className={gate.passed ? "is-pass" : "is-fail"}>
                   <span className="gate-icon" aria-hidden="true">{gate.passed ? "✓" : "✗"}</span>
                   <div>
@@ -536,15 +548,15 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
         <aside className="stock-modal-info" aria-label="Important stock information">
           <section className="stock-info-card">
             <h3>Session &amp; volume</h3>
-            <div className="stock-info-row"><span>Previous close</span><strong>{formatPrice(stock.prev_close)}</strong></div>
-            <div className="stock-info-row"><span>Day range</span><strong>{formatPrice(stock.day_low)} – {formatPrice(stock.day_high)}</strong></div>
-            <div className="stock-range-track" aria-label={`Current price is ${Math.round(dayPosition)} percent through the day range`}>
+            <div className="stock-info-row"><span>{timeframeLabel === "today" ? "Previous close" : "Period start close"}</span><strong>{formatPrice(stock.prev_close)}</strong></div>
+            <div className="stock-info-row"><span>{timeframeLabel === "today" ? "Day range" : "Period range"}</span><strong>{formatPrice(stock.day_low)} – {formatPrice(stock.day_high)}</strong></div>
+            <div className="stock-range-track" aria-label={`Current price is ${Math.round(dayPosition)} percent through the ${timeframeLabel === "today" ? "day" : "period"} range`}>
               <i style={{ width: `${dayPosition}%` }} />
             </div>
             <div className="stock-info-row">
               <span>Volume / RVOL</span>
               <strong>
-                {stock.volume.toLocaleString("en-IN")}
+                {(stock.volume ?? 0).toLocaleString("en-IN")}
                 {rvol != null ? ` · ${rvol.toFixed(2)}x` : ""}
               </strong>
             </div>
@@ -608,8 +620,8 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
             <div className="stock-support-list">
               <div className="stock-support-title">Support &amp; resistance zones</div>
               {chartData?.support_zones?.length ? (
-                chartData.support_zones.map((zone) => (
-                  <div className="stock-info-row" key={zone.label}>
+                chartData.support_zones.map((zone, idx) => (
+                  <div className="stock-info-row" key={`${zone.label}-${idx}`}>
                     <span className="stock-support-badge">
                       {zone.label} · {zone.strength} {zone.strength === 1 ? "test" : "tests"}
                     </span>
@@ -621,8 +633,8 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
                   <span>{chartData ? "No clear support zone below price" : "Loading…"}</span>
                 </div>
               )}
-              {chartData?.resistance_zones?.map((zone) => (
-                <div className="stock-info-row" key={zone.label}>
+              {chartData?.resistance_zones?.map((zone, idx) => (
+                <div className="stock-info-row" key={`${zone.label}-${idx}`}>
                   <span className="stock-resistance-badge">
                     {zone.label} · {zone.strength} {zone.strength === 1 ? "test" : "tests"}
                   </span>
@@ -727,7 +739,7 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
                         <tr><th>Type</th><th>Date</th><th>Client</th><th>Side</th><th>Qty</th><th>Price</th></tr>
                       </thead>
                       <tbody>
-                        {analysis.block_deals.map((deal, idx) => (
+                        {(analysis.block_deals ?? []).map((deal, idx) => (
                           <tr key={`blk-${idx}`}>
                             <td><span className="research-source-tag is-live">BLOCK</span></td>
                             <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>
@@ -737,7 +749,7 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, onClos
                             <td>{dealVal(deal, ["price", "tradePrice", "trade_price"])}</td>
                           </tr>
                         ))}
-                        {analysis.bulk_deals.map((deal, idx) => (
+                        {(analysis.bulk_deals ?? []).map((deal, idx) => (
                           <tr key={`bulk-${idx}`}>
                             <td><span className="research-source-tag is-live">BULK</span></td>
                             <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>

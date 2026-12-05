@@ -80,6 +80,7 @@ export default function App() {
   const [payload, setPayload] = useState<FlowSnapshot | null>(null);
   const [rangeSnapshot, setRangeSnapshot] = useState<FlowSnapshot | null>(null);
   const [loadingRange, setLoadingRange] = useState<boolean>(false);
+  const [rangeError, setRangeError] = useState<string | null>(null);
   const [institutional, setInstitutional] = useState<InstitutionalSummary | null>(null);
   const [loadingInst, setLoadingInst] = useState<boolean>(false);
   const [instActionError, setInstActionError] = useState<string | null>(null);
@@ -133,7 +134,14 @@ export default function App() {
       ws = new WebSocket(WS_URL);
       ws.onmessage = (evt) => {
         retryMs = 2000;
-        setPayload(JSON.parse(evt.data));
+        try {
+          const data = JSON.parse(evt.data) as FlowSnapshot;
+          if (data?.stocks?.length || data?.indices) {
+            setPayload(data);
+          }
+        } catch {
+          // Ignore non-JSON or malformed WebSocket frames
+        }
       };
       ws.onclose = () => {
         if (!alive) return;
@@ -144,9 +152,15 @@ export default function App() {
 
     connect();
     fetch(`${API_BASE}/api/snapshot`)
-      .then((r) => r.json())
-      .then((data: FlowSnapshot) => {
-        if (data?.stocks?.length || data?.indices) setPayload(data);
+      .then((r) => {
+        if (!r.ok) throw new Error(`Snapshot failed (${r.status}).`);
+        return r.json() as Promise<FlowSnapshot>;
+      })
+      .then((data) => {
+        if (!alive) return;
+        if (data?.stocks?.length || data?.indices) {
+          setPayload((prev) => (prev && (prev.stocks?.length || prev.indices) ? prev : data));
+        }
       })
       .catch(() => null);
 
@@ -163,24 +177,37 @@ export default function App() {
   useEffect(() => {
     if (timeframe === "today") {
       setRangeSnapshot(null);
+      setRangeError(null);
       setLoadingRange(false);
       return;
     }
     let cancelled = false;
+    const controller = new AbortController();
     setLoadingRange(true);
+    setRangeSnapshot(null);
+    setRangeError(null);
     fetch(
-      `${API_BASE}/api/snapshot?index=${encodeURIComponent(selectedIndex)}&range=${encodeURIComponent(timeframe)}`
+      `${API_BASE}/api/snapshot?index=${encodeURIComponent(selectedIndex)}&range=${encodeURIComponent(timeframe)}`,
+      { signal: controller.signal }
     )
-      .then((r) => r.json())
-      .then((data: FlowSnapshot) => {
+      .then((r) => {
+        if (!r.ok) throw new Error(`Unable to load ${timeframe} flow (${r.status}).`);
+        return r.json() as Promise<FlowSnapshot>;
+      })
+      .then((data) => {
         if (!cancelled) setRangeSnapshot(data);
       })
-      .catch(() => null)
+      .catch((err: unknown) => {
+        if (!cancelled && !controller.signal.aborted) {
+          setRangeError(err instanceof Error ? err.message : `Unable to load ${timeframe} flow.`);
+        }
+      })
       .finally(() => {
         if (!cancelled) setLoadingRange(false);
       });
     return () => {
       cancelled = true;
+      controller.abort();
     };
   }, [selectedIndex, timeframe]);
 
@@ -308,7 +335,7 @@ export default function App() {
           dii_sell: Number(diiSellInput) || 0,
         }),
       });
-      const result = await resp.json();
+      const result = await resp.json().catch(() => null);
       if (!resp.ok) throw new Error(result?.detail || `Save failed (${resp.status}).`);
       setInstitutional(result as InstitutionalSummary);
       setShowLogForm(false);
@@ -332,7 +359,7 @@ export default function App() {
         `${API_BASE}/api/institutional/fii-dii/${encodeURIComponent(dateStr)}`,
         { method: "DELETE", headers }
       );
-      const result = await resp.json();
+      const result = await resp.json().catch(() => null);
       if (!resp.ok) throw new Error(result?.detail || `Delete failed (${resp.status}).`);
       setInstitutional(result as InstitutionalSummary);
     } catch (err) {
@@ -346,6 +373,7 @@ export default function App() {
     if (Number.isNaN(d.getTime())) return snapshot.updated_at_ist;
     return (
       d.toLocaleString("en-GB", {
+        timeZone: "Asia/Kolkata",
         day: "numeric",
         month: "short",
         year: "numeric",
@@ -481,6 +509,12 @@ export default function App() {
           </div>
         </div>
       </div>
+
+      {rangeError && (
+        <div role="status" className="empty-state" style={{ marginBottom: 14 }}>
+          {rangeError} Showing today&apos;s snapshot instead.
+        </div>
+      )}
 
       {snapshot?.error && (
         <div role="status" className="empty-state" style={{ marginBottom: 14 }}>
@@ -884,6 +918,7 @@ export default function App() {
         stock={drawerStock}
         quoteSource={snapshot?.source}
         quoteUpdatedAt={snapshot?.updated_at_ist}
+        timeframeLabel={activeTimeframeLabel.toLowerCase()}
         onClose={() => setDrawerOpen(false)}
       />
     </div>
