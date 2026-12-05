@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Iterable, List, Optional
@@ -11,12 +12,20 @@ import httpx
 
 IST = timezone(timedelta(hours=5, minutes=30))
 YAHOO_CHART_URL = "https://query1.finance.yahoo.com/v8/finance/chart/{ticker}?interval=1d&range=5d"
+YAHOO_HOSTS = ("https://query1.finance.yahoo.com", "https://query2.finance.yahoo.com")
 YAHOO_CRUMB_URL = "https://query1.finance.yahoo.com/v1/test/getcrumb"
 YAHOO_SUMMARY_URL = "https://query1.finance.yahoo.com/v10/finance/quoteSummary/{ticker}"
 YAHOO_SUMMARY_MODULES = (
     "summaryDetail,defaultKeyStatistics,financialData,earningsTrend,"
-    "earningsHistory,incomeStatementHistory,balanceSheetHistory,"
-    "cashflowStatementHistory,majorHoldersBreakdown,calendarEvents"
+    "earningsHistory,majorHoldersBreakdown,calendarEvents"
+)
+YAHOO_TIMESERIES_TYPES = (
+    "annualTotalRevenue,annualNetIncome,annualOperatingIncome,annualEBIT,annualEBITDA,"
+    "annualInterestExpense,annualTotalAssets,annualCurrentLiabilities,annualTotalDebt,"
+    "annualCashAndCashEquivalents,annualOperatingCashFlow,annualFreeCashFlow,"
+    "annualCapitalExpenditure,annualOrdinarySharesNumber,annualShareIssued,"
+    "annualStockholdersEquity,quarterlyPeRatio,quarterlyPbRatio,"
+    "quarterlyEnterprisesValueEBITDARatio,trailingEnterprisesValueEBITDARatio"
 )
 
 
@@ -296,18 +305,32 @@ class YahooFinanceClient:
         async with self._crumb_lock:
             if not force and self._crumb and (time.monotonic() - self._crumb_ts) < 1800:
                 return self._crumb
-            try:
-                # Seed Yahoo session cookies before requesting crumb.
-                await self._client.get("https://fc.yahoo.com", headers={"Accept": "text/html"})
-                resp = await self._client.get(YAHOO_CRUMB_URL, headers={"Accept": "text/plain"})
-                if resp.status_code == 200:
-                    crumb = resp.text.strip()
-                    if crumb and "<" not in crumb:
-                        self._crumb = crumb
-                        self._crumb_ts = time.monotonic()
-                        return crumb
-            except Exception:
-                return None
+            if force:
+                self._crumb = None
+                self._crumb_ts = 0.0
+            cookie_seeds = (
+                ("https://fc.yahoo.com", {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}),
+                ("https://finance.yahoo.com/quote/RELIANCE.NS", {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}),
+            )
+            for seed_url, seed_headers in cookie_seeds:
+                try:
+                    await self._client.get(seed_url, headers=seed_headers)
+                except Exception:
+                    continue
+                for host in YAHOO_HOSTS:
+                    try:
+                        resp = await self._client.get(
+                            f"{host}/v1/test/getcrumb",
+                            headers={"Accept": "text/plain"},
+                        )
+                        if resp.status_code == 200:
+                            crumb = resp.text.strip()
+                            if crumb and "<" not in crumb and "{" not in crumb:
+                                self._crumb = crumb
+                                self._crumb_ts = time.monotonic()
+                                return crumb
+                    except Exception:
+                        continue
             return None
 
     @staticmethod
@@ -395,7 +418,7 @@ class YahooFinanceClient:
             op_inc = _raw_num(row.get("operatingIncome"))
             if rev and op_inc is not None and rev > 0:
                 opm_hist.append(op_inc / rev)
-        opm_3y_avg = (sum(opm_hist) / len(opm_hist)) if opm_hist else opm_now
+        opm_3y_avg = (sum(opm_hist) / len(opm_hist)) if opm_hist else None
         opm_delta_bps = (
             round((opm_now - opm_3y_avg) * 10000.0, 0)
             if (opm_now is not None and opm_3y_avg is not None)
@@ -429,14 +452,18 @@ class YahooFinanceClient:
         if fwd_eps_growth is None:
             fwd_eps_growth = _raw_num(fd.get("earningsGrowth"))
 
-        eps_est = (trend_0y or chosen_trend).get("epsEstimate") or {}
-        eps_curr = _raw_num(eps_est.get("current"))
-        eps_90d = _raw_num(eps_est.get("90daysAgo"))
-        eps_rev_90d_pct = (
-            round(((eps_curr - eps_90d) / abs(eps_90d)) * 100.0, 2)
-            if (eps_curr is not None and eps_90d is not None and abs(eps_90d) > 1e-6)
-            else None
-        )
+        trend_0q = next((t for t in trend_list if t.get("period") == "0q"), None)
+        eps_rev_90d_pct: Optional[float] = None
+        for candidate in (trend_0y, chosen_trend, trend_0q):
+            if not candidate:
+                continue
+            eps_est = candidate.get("epsTrend") or candidate.get("epsEstimate") or {}
+            eps_curr = _raw_num(eps_est.get("current"))
+            eps_90d = _raw_num(eps_est.get("90daysAgo"))
+            # Yahoo emits current=0.0 when annual consensus was cleared; skip zero placeholders.
+            if eps_curr is not None and abs(eps_curr) > 1e-6 and eps_90d is not None and abs(eps_90d) > 1e-6:
+                eps_rev_90d_pct = round(((eps_curr - eps_90d) / abs(eps_90d)) * 100.0, 2)
+                break
 
         # Latest quarterly EPS surprise
         hist_list = eh.get("history") or []
@@ -502,27 +529,417 @@ class YahooFinanceClient:
             "days_to_earnings": days_to_earnings,
         }
 
-    async def fetch_stock_fundamentals(self, symbol: str) -> Optional[Dict[str, Any]]:
-        """Fetch Yahoo quoteSummary fundamental modules using cookie+crumb; never raises."""
-        ticker = quote(f"{symbol.strip().upper()}.NS", safe="")
-        try:
-            crumb = await self._ensure_crumb()
-            if not crumb:
-                return None
-            url = f"{YAHOO_SUMMARY_URL.format(ticker=ticker)}?modules={YAHOO_SUMMARY_MODULES}&crumb={quote(crumb, safe='')}"
-            async with self._sem:
-                resp = await self._client.get(url)
-                if resp.status_code in (401, 403):
-                    crumb = await self._ensure_crumb(force=True)
-                    if not crumb:
-                        return None
-                    url = f"{YAHOO_SUMMARY_URL.format(ticker=ticker)}?modules={YAHOO_SUMMARY_MODULES}&crumb={quote(crumb, safe='')}"
-                    resp = await self._client.get(url)
-                if resp.status_code != 200:
-                    return None
-                return self._parse_quote_summary(resp.json())
-        except Exception:
+    @staticmethod
+    def _parse_timeseries_fundamentals(payload: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+        """Parse Yahoo fundamentals-timeseries payload into annual & ratio metrics."""
+        results = payload.get("timeseries", {}).get("result") or []
+        if not results:
             return None
+
+        by_type: Dict[str, Dict[str, float]] = {}
+        for item in results:
+            if not isinstance(item, dict):
+                continue
+            types = (item.get("meta") or {}).get("type") or []
+            if not types:
+                continue
+            key = str(types[0])
+            entries = item.get(key) or []
+            date_map: Dict[str, float] = {}
+            for row in entries:
+                if not isinstance(row, dict):
+                    continue
+                as_of = str(row.get("asOfDate") or "").strip()
+                val = _raw_num(row.get("reportedValue"))
+                if as_of and val is not None:
+                    date_map[as_of] = val
+            if date_map:
+                by_type[key] = dict(sorted(date_map.items()))
+
+        if not by_type:
+            return None
+
+        def _series(name: str) -> List[tuple[str, float]]:
+            return list((by_type.get(name) or {}).items())
+
+        def _latest(name: str) -> Optional[float]:
+            pts = _series(name)
+            return pts[-1][1] if pts else None
+
+        revs = _series("annualTotalRevenue")
+        nis = _series("annualNetIncome")
+        op_incs = _series("annualOperatingIncome")
+        ebits = _series("annualEBIT")
+        ebitdas = _series("annualEBITDA")
+        int_exps = _series("annualInterestExpense")
+        assets_map = by_type.get("annualTotalAssets") or {}
+        curr_liab_map = by_type.get("annualCurrentLiabilities") or {}
+        ebit_map = by_type.get("annualEBIT") or {}
+        int_map = by_type.get("annualInterestExpense") or {}
+        rev_map = by_type.get("annualTotalRevenue") or {}
+        op_inc_map = by_type.get("annualOperatingIncome") or {}
+        ni_map = by_type.get("annualNetIncome") or {}
+        ocf_map = by_type.get("annualOperatingCashFlow") or {}
+        fcf_map = by_type.get("annualFreeCashFlow") or {}
+        capex_map = by_type.get("annualCapitalExpenditure") or {}
+
+        # ROCE = EBIT / (Total Assets - Current Liabilities) on latest shared annual date
+        roce_pct: Optional[float] = None
+        for dt in sorted(ebit_map.keys(), reverse=True):
+            eb = ebit_map.get(dt)
+            ta = assets_map.get(dt)
+            cl = curr_liab_map.get(dt)
+            if eb is not None and ta is not None and cl is not None and (ta - cl) > 0:
+                roce_pct = round((eb / (ta - cl)) * 100.0, 2)
+                break
+
+        # Interest Coverage Ratio = EBIT / |Interest Expense|
+        icr: Optional[float] = None
+        for dt in sorted(ebit_map.keys(), reverse=True):
+            eb = ebit_map.get(dt)
+            ie = int_map.get(dt)
+            if eb is not None and ie is not None and abs(ie) > 0:
+                icr = round(eb / abs(ie), 2)
+                break
+
+        # OPM & 3Y OPM delta (bps)
+        opm_hist: List[float] = []
+        for dt in sorted(rev_map.keys()):
+            r_val = rev_map.get(dt)
+            o_val = op_inc_map.get(dt)
+            if r_val and o_val is not None and r_val > 0:
+                opm_hist.append(o_val / r_val)
+        opm_pct = round(opm_hist[-1] * 100.0, 2) if opm_hist else None
+        opm_3y = opm_hist[-3:]
+        opm_delta_bps = (
+            round((opm_3y[-1] - (sum(opm_3y) / len(opm_3y))) * 10000.0, 0)
+            if len(opm_3y) >= 2
+            else None
+        )
+
+        # EBITDA margin, ROE, ROA fallbacks
+        ebitda_margin_pct: Optional[float] = None
+        if ebitdas:
+            dt_e, val_e = ebitdas[-1]
+            r_e = rev_map.get(dt_e)
+            if r_e and r_e > 0:
+                ebitda_margin_pct = round((val_e / r_e) * 100.0, 2)
+
+        equity_map = by_type.get("annualStockholdersEquity") or {}
+        roe_pct: Optional[float] = None
+        for dt in sorted(ni_map.keys(), reverse=True):
+            ni_v = ni_map.get(dt)
+            eq_v = equity_map.get(dt)
+            if ni_v is not None and eq_v is not None and eq_v > 0:
+                roe_pct = round((ni_v / eq_v) * 100.0, 2)
+                break
+
+        roa_pct: Optional[float] = None
+        for dt in sorted(ni_map.keys(), reverse=True):
+            ni_v = ni_map.get(dt)
+            ta_v = assets_map.get(dt)
+            if ni_v is not None and ta_v is not None and ta_v > 0:
+                roa_pct = round((ni_v / ta_v) * 100.0, 2)
+                break
+
+        # Cash conversion & FCF consistency (up to last 3 years)
+        cfo_pat_ratios: List[float] = []
+        fcf_positive_years = 0
+        fcf_total_years = 0
+        all_cf_dates = sorted(set(ocf_map.keys()) | set(fcf_map.keys()))
+        for dt in all_cf_dates[-3:]:
+            ocf_v = ocf_map.get(dt)
+            ni_v = ni_map.get(dt)
+            if ocf_v is not None and ni_v is not None and ni_v > 0:
+                cfo_pat_ratios.append(ocf_v / ni_v)
+            fcf_v = fcf_map.get(dt)
+            if fcf_v is None and ocf_v is not None and dt in capex_map:
+                fcf_v = ocf_v - abs(capex_map[dt])
+            if fcf_v is not None:
+                fcf_total_years += 1
+                if fcf_v > 0:
+                    fcf_positive_years += 1
+
+        cfo_to_pat = round(cfo_pat_ratios[-1], 2) if cfo_pat_ratios else None
+        cfo_to_pat_3y = (
+            round(sum(cfo_pat_ratios) / len(cfo_pat_ratios), 2) if cfo_pat_ratios else None
+        )
+
+        latest_fcf = _latest("annualFreeCashFlow")
+        if latest_fcf is None and all_cf_dates:
+            last_dt = all_cf_dates[-1]
+            if last_dt in ocf_map and last_dt in capex_map:
+                latest_fcf = ocf_map[last_dt] - abs(capex_map[last_dt])
+
+        # Leverage
+        latest_debt = _latest("annualTotalDebt")
+        latest_cash = _latest("annualCashAndCashEquivalents")
+        latest_ebitda = _latest("annualEBITDA")
+        net_debt_to_ebitda = (
+            round((latest_debt - (latest_cash or 0.0)) / latest_ebitda, 2)
+            if (latest_debt is not None and latest_ebitda and latest_ebitda > 0)
+            else None
+        )
+
+        # Growth CAGRs (take up to last 4 annual points -> max 3Y span)
+        rev_vals = [v for _, v in revs[-4:]]
+        rev_growth_pct = (
+            round(((rev_vals[-1] - rev_vals[-2]) / rev_vals[-2]) * 100.0, 2)
+            if len(rev_vals) >= 2 and rev_vals[-2] > 0
+            else None
+        )
+        rev_cagr_3y = _cagr(rev_vals[-1], rev_vals[0], len(rev_vals) - 1) if len(rev_vals) >= 2 else None
+
+        ni_vals = [v for _, v in nis[-4:]]
+        eps_cagr_3y = _cagr(ni_vals[-1], ni_vals[0], len(ni_vals) - 1) if len(ni_vals) >= 2 else None
+
+        shares_series = _series("annualOrdinarySharesNumber") or _series("annualShareIssued")
+        share_vals = [v for _, v in shares_series[-4:]]
+        share_cagr = _cagr(share_vals[-1], share_vals[0], len(share_vals) - 1) if len(share_vals) >= 2 else None
+
+        trailing_pe = _latest("quarterlyPeRatio")
+        price_to_book = _latest("quarterlyPbRatio")
+        ev_to_ebitda = (
+            _latest("trailingEnterprisesValueEBITDARatio")
+            or _latest("quarterlyEnterprisesValueEBITDARatio")
+        )
+
+        return {
+            "trailing_pe": round(trailing_pe, 2) if trailing_pe is not None else None,
+            "price_to_book": round(price_to_book, 2) if price_to_book is not None else None,
+            "ev_to_ebitda": round(ev_to_ebitda, 2) if ev_to_ebitda is not None else None,
+            "roe_pct": roe_pct,
+            "roa_pct": roa_pct,
+            "roce_pct": roce_pct,
+            "ebitda_margin_pct": ebitda_margin_pct,
+            "opm_pct": opm_pct,
+            "opm_delta_bps": opm_delta_bps,
+            "free_cash_flow": latest_fcf,
+            "cfo_to_pat": cfo_to_pat,
+            "cfo_to_pat_3y": cfo_to_pat_3y,
+            "fcf_positive_years": fcf_positive_years,
+            "fcf_total_years": fcf_total_years,
+            "net_debt_to_ebitda": net_debt_to_ebitda,
+            "icr": icr,
+            "rev_growth_pct": rev_growth_pct,
+            "rev_cagr_3y_pct": round(rev_cagr_3y, 2) if rev_cagr_3y is not None else None,
+            "eps_cagr_3y_pct": round(eps_cagr_3y, 2) if eps_cagr_3y is not None else None,
+            "share_count_cagr_pct": round(share_cagr, 2) if share_cagr is not None else None,
+        }
+
+    @staticmethod
+    def _parse_screener_html(html: str) -> Optional[Dict[str, Any]]:
+        """Parse public Screener.in HTML ratios, growth tables, and shareholding."""
+        if not html or "Market Cap" not in html:
+            return None
+
+        def _parse_scalar(txt: str) -> Optional[float]:
+            cleaned = re.sub(r"[^0-9.\-]", "", txt or "")
+            if not cleaned or cleaned in ("-", ".", "-."):
+                return None
+            try:
+                return float(cleaned)
+            except ValueError:
+                return None
+
+        ratios: Dict[str, float] = {}
+        for name_raw, val_raw in re.findall(
+            r'<span class="name">\s*([^<]+?)\s*</span>.*?<span class="number">([^<]*)</span>',
+            html,
+            re.S,
+        ):
+            name = re.sub(r"\s+", " ", name_raw).strip().lower()
+            num = _parse_scalar(val_raw)
+            if num is not None and name not in ratios:
+                ratios[name] = num
+
+        if not ratios:
+            return None
+
+        out: Dict[str, Any] = {}
+        if "market cap" in ratios and ratios["market cap"] > 0:
+            out["market_cap"] = round(ratios["market cap"] * 1e7, 2)
+        if "stock p/e" in ratios:
+            out["trailing_pe"] = round(ratios["stock p/e"], 2)
+        if "current price" in ratios and "book value" in ratios and ratios["book value"] > 0:
+            out["price_to_book"] = round(ratios["current price"] / ratios["book value"], 2)
+        if "dividend yield" in ratios:
+            out["dividend_yield_pct"] = round(ratios["dividend yield"], 2)
+        if "roce" in ratios:
+            out["roce_pct"] = round(ratios["roce"], 2)
+        if "roe" in ratios:
+            out["roe_pct"] = round(ratios["roe"], 2)
+
+        for tbl_html in re.findall(r'<table class="ranges-table">(.*?)</table>', html, re.S):
+            title_m = re.search(r"<th[^>]*>(.*?)</th>", tbl_html, re.S)
+            title = re.sub(r"\s+", " ", re.sub(r"<[^>]+>", "", title_m.group(1))).strip().lower() if title_m else ""
+            rows = {
+                re.sub(r"\s+", " ", k).strip().rstrip(":").lower(): _parse_scalar(v)
+                for k, v in re.findall(r"<tr>\s*<td>(.*?)</td>\s*<td>(.*?)</td>\s*</tr>", tbl_html, re.S)
+            }
+            if "sales growth" in title:
+                if rows.get("ttm") is not None:
+                    out["rev_growth_pct"] = round(rows["ttm"], 2)
+                if rows.get("3 years") is not None:
+                    out["rev_cagr_3y_pct"] = round(rows["3 years"], 2)
+            elif "profit growth" in title:
+                if rows.get("3 years") is not None:
+                    out["eps_cagr_3y_pct"] = round(rows["3 years"], 2)
+
+        sh_sec = re.search(r'id="shareholding"(.*?)</section>', html, re.S)
+        if sh_sec:
+            sh_rows = re.findall(r"<tr[^>]*>\s*<td[^>]*>(.*?)</td>(.*?)</tr>", sh_sec.group(1), re.S)
+            for name_html, rest in sh_rows:
+                row_name = re.sub(r"&nbsp;|\+", " ", re.sub(r"<[^>]+>", "", name_html)).strip().lower()
+                vals = [
+                    _parse_scalar(re.sub(r"<[^>]+>", "", v))
+                    for v in re.findall(r"<td[^>]*>(.*?)</td>", rest, re.S)
+                ]
+                latest_val = next((v for v in reversed(vals) if v is not None), None)
+                if latest_val is None:
+                    continue
+                if row_name.startswith("promoters") and "insider_pct" not in out:
+                    out["insider_pct"] = round(latest_val, 2)
+                elif row_name.startswith("fiis") and "fii_pct" not in out:
+                    out["fii_pct"] = round(latest_val, 2)
+                elif row_name.startswith("diis") and "dii_pct" not in out:
+                    out["dii_pct"] = round(latest_val, 2)
+
+        if "fii_pct" in out or "dii_pct" in out:
+            out["institution_pct"] = round((out.get("fii_pct") or 0.0) + (out.get("dii_pct") or 0.0), 2)
+
+        return out or None
+
+    async def _fetch_quote_summary(self, ticker: str) -> Optional[Dict[str, Any]]:
+        """Fetch Yahoo quoteSummary across query1/query2 with cookie+crumb."""
+        crumb = await self._ensure_crumb()
+        if not crumb:
+            return None
+        for host in YAHOO_HOSTS:
+            url = f"{host}/v10/finance/quoteSummary/{ticker}?modules={YAHOO_SUMMARY_MODULES}&crumb={quote(crumb, safe='')}"
+            try:
+                async with self._sem:
+                    resp = await self._client.get(url)
+                    if resp.status_code in (401, 403):
+                        refreshed = await self._ensure_crumb(force=True)
+                        if not refreshed:
+                            continue
+                        crumb = refreshed
+                        url = f"{host}/v10/finance/quoteSummary/{ticker}?modules={YAHOO_SUMMARY_MODULES}&crumb={quote(crumb, safe='')}"
+                        resp = await self._client.get(url)
+                    if resp.status_code != 200:
+                        continue
+                    parsed = self._parse_quote_summary(resp.json())
+                    if parsed:
+                        return parsed
+            except Exception:
+                continue
+        return None
+
+    async def _fetch_timeseries_fundamentals(self, ticker: str) -> Optional[Dict[str, Any]]:
+        """Fetch Yahoo fundamentals-timeseries (no crumb required) across query1/query2."""
+        p2 = int(time.time()) + 86400 * 30
+        p1 = p2 - 86400 * 365 * 6
+        for host in YAHOO_HOSTS:
+            url = (
+                f"{host}/ws/fundamentals-timeseries/v1/finance/timeseries/{ticker}"
+                f"?type={YAHOO_TIMESERIES_TYPES}&period1={p1}&period2={p2}"
+            )
+            try:
+                async with self._sem:
+                    resp = await self._client.get(url)
+                    if resp.status_code != 200:
+                        continue
+                    parsed = self._parse_timeseries_fundamentals(resp.json())
+                    if parsed:
+                        return parsed
+            except Exception:
+                continue
+        return None
+
+    async def _fetch_screener_fundamentals(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Fetch Screener.in consolidated/standalone fundamentals as secondary fallback."""
+        clean_sym = quote(symbol.strip().upper(), safe="")
+        urls = (
+            f"https://www.screener.in/company/{clean_sym}/consolidated/",
+            f"https://www.screener.in/company/{clean_sym}/",
+        )
+        headers = {"Accept": "text/html,application/xhtml+xml,*/*;q=0.8"}
+        for url in urls:
+            try:
+                async with self._sem:
+                    resp = await self._client.get(url, headers=headers)
+                    if resp.status_code != 200:
+                        continue
+                    parsed = self._parse_screener_html(resp.text)
+                    if parsed:
+                        return parsed
+            except Exception:
+                continue
+        return None
+
+    async def fetch_stock_fundamentals(self, symbol: str) -> Optional[Dict[str, Any]]:
+        """Fetch fundamentals from Yahoo quoteSummary, timeseries, and Screener fallback; never raises."""
+        norm_sym = symbol.strip().upper()
+        ticker = quote(f"{norm_sym}.NS", safe="")
+        qs_res, ts_res, scr_res = await asyncio.gather(
+            self._fetch_quote_summary(ticker),
+            self._fetch_timeseries_fundamentals(ticker),
+            self._fetch_screener_fundamentals(norm_sym),
+            return_exceptions=True,
+        )
+        qs = qs_res if isinstance(qs_res, dict) else {}
+        ts = ts_res if isinstance(ts_res, dict) else {}
+        scr = scr_res if isinstance(scr_res, dict) else {}
+
+        if not qs and not ts and not scr:
+            return None
+
+        merged: Dict[str, Any] = {}
+        # Prefer statement-derived historical metrics from timeseries over deprecated quoteSummary statements
+        ts_priority_keys = {
+            "roce_pct",
+            "icr",
+            "opm_delta_bps",
+            "cfo_to_pat",
+            "cfo_to_pat_3y",
+            "fcf_positive_years",
+            "fcf_total_years",
+            "rev_cagr_3y_pct",
+            "eps_cagr_3y_pct",
+            "share_count_cagr_pct",
+        }
+        all_keys = set(qs.keys()) | set(ts.keys()) | set(scr.keys())
+        for key in all_keys:
+            if key in ts_priority_keys:
+                if key in ("fcf_positive_years", "fcf_total_years"):
+                    ts_tot = ts.get("fcf_total_years") or 0
+                    qs_tot = qs.get("fcf_total_years") or 0
+                    merged[key] = ts.get(key) if ts_tot > 0 else (qs.get(key) if qs_tot > 0 else 0)
+                else:
+                    merged[key] = (
+                        ts.get(key)
+                        if ts.get(key) is not None
+                        else (qs.get(key) if qs.get(key) is not None else scr.get(key))
+                    )
+            else:
+                merged[key] = (
+                    qs.get(key)
+                    if qs.get(key) is not None
+                    else (ts.get(key) if ts.get(key) is not None else scr.get(key))
+                )
+
+        # Recompute FCF yield if FCF & market cap came from different sources (e.g. timeseries + Screener)
+        fcf = merged.get("free_cash_flow")
+        mcap = merged.get("market_cap")
+        if merged.get("fcf_yield_pct") is None and fcf is not None and mcap and mcap > 0:
+            merged["fcf_yield_pct"] = round((fcf / mcap) * 100.0, 2)
+
+        has_signal = any(
+            v is not None and not (k in ("fcf_positive_years", "fcf_total_years") and v == 0)
+            for k, v in merged.items()
+        )
+        return merged if has_signal else None
 
     async def fetch_range_quotes(
         self,

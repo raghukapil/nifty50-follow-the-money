@@ -570,6 +570,315 @@ def test_cors_headers_for_render_and_trailing_slash_env():
             os.environ["CORS_ALLOWED_ORIGIN_REGEX"] = prev_regex
 
 
+def test_yahoo_quote_summary_eps_trend_and_zero_placeholder():
+    # Valid epsTrend on 0y populates eps_revision_90d_pct; missing history yields None for opm_delta_bps
+    parsed = YahooFinanceClient._parse_quote_summary({
+        "quoteSummary": {
+            "result": [{
+                "summaryDetail": {"trailingPE": {"raw": 22.0}},
+                "financialData": {"operatingMargins": {"raw": 0.12}},
+                "earningsTrend": {
+                    "trend": [
+                        {"period": "0q", "epsTrend": {"current": {"raw": 13.0}, "90daysAgo": {"raw": 12.5}}},
+                        {"period": "0y", "growth": {"raw": 0.1}, "epsTrend": {"current": {"raw": 38.2}, "90daysAgo": {"raw": 33.27}}},
+                    ]
+                },
+            }]
+        }
+    })
+    assert parsed is not None
+    assert parsed["opm_pct"] == 12.0
+    assert parsed["opm_delta_bps"] is None
+    assert parsed["eps_revision_90d_pct"] == round(((38.2 - 33.27) / 33.27) * 100.0, 2)
+
+    # Zeroed annual placeholder on 0y falls back to 0q instead of emitting -100%
+    parsed_zero = YahooFinanceClient._parse_quote_summary({
+        "quoteSummary": {
+            "result": [{
+                "summaryDetail": {"trailingPE": {"raw": 18.8}},
+                "earningsTrend": {
+                    "trend": [
+                        {"period": "0q", "epsTrend": {"current": {"raw": 12.955}, "90daysAgo": {"raw": 12.915}}},
+                        {"period": "0y", "epsTrend": {"current": {"raw": 0.0}, "90daysAgo": {"raw": 56.4}}},
+                    ]
+                },
+            }]
+        }
+    })
+    assert parsed_zero is not None
+    assert parsed_zero["eps_revision_90d_pct"] == round(((12.955 - 12.915) / 12.915) * 100.0, 2)
+
+
+def test_yahoo_timeseries_and_screener_parsers():
+    ts_payload = {
+        "timeseries": {
+            "result": [
+                {
+                    "meta": {"type": ["annualTotalRevenue"]},
+                    "annualTotalRevenue": [
+                        {"asOfDate": "2023-03-31", "reportedValue": {"raw": 1000.0}},
+                        {"asOfDate": "2024-03-31", "reportedValue": {"raw": 1100.0}},
+                        {"asOfDate": "2025-03-31", "reportedValue": {"raw": 1210.0}},
+                        {"asOfDate": "2026-03-31", "reportedValue": {"raw": 1331.0}},
+                    ],
+                },
+                {
+                    "meta": {"type": ["annualOperatingIncome"]},
+                    "annualOperatingIncome": [
+                        {"asOfDate": "2024-03-31", "reportedValue": {"raw": 198.0}},
+                        {"asOfDate": "2025-03-31", "reportedValue": {"raw": 242.0}},
+                        {"asOfDate": "2026-03-31", "reportedValue": {"raw": 292.82}},
+                    ],
+                },
+                {
+                    "meta": {"type": ["annualNetIncome"]},
+                    "annualNetIncome": [
+                        {"asOfDate": "2024-03-31", "reportedValue": {"raw": 100.0}},
+                        {"asOfDate": "2025-03-31", "reportedValue": {"raw": 120.0}},
+                        {"asOfDate": "2026-03-31", "reportedValue": {"raw": 144.0}},
+                    ],
+                },
+                {
+                    "meta": {"type": ["annualEBIT"]},
+                    "annualEBIT": [{"asOfDate": "2026-03-31", "reportedValue": {"raw": 250.0}}],
+                },
+                {
+                    "meta": {"type": ["annualEBITDA"]},
+                    "annualEBITDA": [{"asOfDate": "2026-03-31", "reportedValue": {"raw": 320.0}}],
+                },
+                {
+                    "meta": {"type": ["annualInterestExpense"]},
+                    "annualInterestExpense": [{"asOfDate": "2026-03-31", "reportedValue": {"raw": -25.0}}],
+                },
+                {
+                    "meta": {"type": ["annualTotalAssets"]},
+                    "annualTotalAssets": [{"asOfDate": "2026-03-31", "reportedValue": {"raw": 1500.0}}],
+                },
+                {
+                    "meta": {"type": ["annualCurrentLiabilities"]},
+                    "annualCurrentLiabilities": [{"asOfDate": "2026-03-31", "reportedValue": {"raw": 500.0}}],
+                },
+                {
+                    "meta": {"type": ["annualTotalDebt"]},
+                    "annualTotalDebt": [{"asOfDate": "2026-03-31", "reportedValue": {"raw": 400.0}}],
+                },
+                {
+                    "meta": {"type": ["annualCashAndCashEquivalents"]},
+                    "annualCashAndCashEquivalents": [{"asOfDate": "2026-03-31", "reportedValue": {"raw": 80.0}}],
+                },
+                {
+                    "meta": {"type": ["annualOperatingCashFlow"]},
+                    "annualOperatingCashFlow": [
+                        {"asOfDate": "2024-03-31", "reportedValue": {"raw": 110.0}},
+                        {"asOfDate": "2025-03-31", "reportedValue": {"raw": 144.0}},
+                        {"asOfDate": "2026-03-31", "reportedValue": {"raw": 180.0}},
+                    ],
+                },
+                {
+                    "meta": {"type": ["annualFreeCashFlow"]},
+                    "annualFreeCashFlow": [
+                        {"asOfDate": "2024-03-31", "reportedValue": {"raw": 30.0}},
+                        {"asOfDate": "2025-03-31", "reportedValue": {"raw": -10.0}},
+                        {"asOfDate": "2026-03-31", "reportedValue": {"raw": 60.0}},
+                    ],
+                },
+                {
+                    "meta": {"type": ["annualOrdinarySharesNumber"]},
+                    "annualOrdinarySharesNumber": [
+                        {"asOfDate": "2024-03-31", "reportedValue": {"raw": 100.0}},
+                        {"asOfDate": "2026-03-31", "reportedValue": {"raw": 98.0}},
+                    ],
+                },
+                {
+                    "meta": {"type": ["quarterlyPeRatio"]},
+                    "quarterlyPeRatio": [{"asOfDate": "2026-09-30", "reportedValue": {"raw": 21.5}}],
+                },
+                {
+                    "meta": {"type": ["trailingEnterprisesValueEBITDARatio"]},
+                    "trailingEnterprisesValueEBITDARatio": [{"asOfDate": "2026-11-23", "reportedValue": {"raw": 9.8}}],
+                },
+            ]
+        }
+    }
+    ts_parsed = YahooFinanceClient._parse_timeseries_fundamentals(ts_payload)
+    assert ts_parsed is not None
+    assert ts_parsed["roce_pct"] == 25.0
+    assert ts_parsed["icr"] == 10.0
+    assert ts_parsed["opm_pct"] == 22.0
+    assert ts_parsed["opm_delta_bps"] == 200.0
+    assert ts_parsed["cfo_to_pat"] == 1.25
+    assert ts_parsed["fcf_positive_years"] == 2
+    assert ts_parsed["fcf_total_years"] == 3
+    assert ts_parsed["net_debt_to_ebitda"] == 1.0
+    assert ts_parsed["rev_growth_pct"] == 10.0
+    assert ts_parsed["rev_cagr_3y_pct"] == 10.0
+    assert ts_parsed["eps_cagr_3y_pct"] == 20.0
+    assert ts_parsed["trailing_pe"] == 21.5
+    assert ts_parsed["ev_to_ebitda"] == 9.8
+
+    screener_html = """
+    <ul id="top-ratios">
+      <li><span class="name">Market Cap</span><span class="value">₹ <span class="number">2,00,000</span> Cr.</span></li>
+      <li><span class="name">Current Price</span><span class="value">₹ <span class="number">1,000</span></span></li>
+      <li><span class="name">Stock P/E</span><span class="value"><span class="number">20.5</span></span></li>
+      <li><span class="name">Book Value</span><span class="value">₹ <span class="number">400</span></span></li>
+      <li><span class="name">Dividend Yield</span><span class="value"><span class="number">1.45</span> %</span></li>
+      <li><span class="name">ROCE</span><span class="value"><span class="number">19.2</span> %</span></li>
+      <li><span class="name">ROE</span><span class="value"><span class="number">16.8</span> %</span></li>
+    </ul>
+    <table class="ranges-table"><tr><th>Compounded Sales Growth</th></tr><tr><td>3 Years:</td><td>14%</td></tr><tr><td>TTM:</td><td>18%</td></tr></table>
+    <table class="ranges-table"><tr><th>Compounded Profit Growth</th></tr><tr><td>3 Years:</td><td>16%</td></tr></table>
+    <section id="shareholding">
+      <table><tbody>
+        <tr><td>Promoters&nbsp;+</td><td>50.10%</td><td>50.44%</td></tr>
+        <tr><td>FIIs&nbsp;+</td><td>18.00%</td><td>17.50%</td></tr>
+        <tr><td>DIIs&nbsp;+</td><td>20.00%</td><td>21.25%</td></tr>
+      </tbody></table>
+    </section>
+    """
+    scr_parsed = YahooFinanceClient._parse_screener_html(screener_html)
+    assert scr_parsed is not None
+    assert scr_parsed["market_cap"] == 2_000_000_000_000.0
+    assert scr_parsed["trailing_pe"] == 20.5
+    assert scr_parsed["price_to_book"] == 2.5
+    assert scr_parsed["dividend_yield_pct"] == 1.45
+    assert scr_parsed["roce_pct"] == 19.2
+    assert scr_parsed["roe_pct"] == 16.8
+    assert scr_parsed["rev_growth_pct"] == 18.0
+    assert scr_parsed["rev_cagr_3y_pct"] == 14.0
+    assert scr_parsed["eps_cagr_3y_pct"] == 16.0
+    assert scr_parsed["insider_pct"] == 50.44
+    assert scr_parsed["fii_pct"] == 17.5
+    assert scr_parsed["dii_pct"] == 21.25
+    assert scr_parsed["institution_pct"] == 38.75
+
+
+def test_fetch_stock_fundamentals_fallback_merge():
+    import asyncio
+
+    client = YahooFinanceClient()
+
+    async def _fail_qs(_ticker: str):
+        return None
+
+    async def _ok_ts(_ticker: str):
+        return {
+            "trailing_pe": 21.5,
+            "ev_to_ebitda": 9.8,
+            "roce_pct": 14.5,
+            "icr": 6.2,
+            "opm_pct": 15.0,
+            "opm_delta_bps": 45.0,
+            "free_cash_flow": 40_000_000_000.0,
+            "cfo_to_pat": 1.15,
+            "cfo_to_pat_3y": 1.1,
+            "fcf_positive_years": 3,
+            "fcf_total_years": 3,
+            "net_debt_to_ebitda": 1.1,
+            "rev_growth_pct": 12.0,
+            "rev_cagr_3y_pct": 11.0,
+            "eps_cagr_3y_pct": 14.0,
+            "share_count_cagr_pct": -0.2,
+        }
+
+    async def _ok_scr(_symbol: str):
+        return {
+            "market_cap": 1_000_000_000_000.0,
+            "trailing_pe": 22.0,
+            "price_to_book": 2.4,
+            "dividend_yield_pct": 1.1,
+            "roe_pct": 15.5,
+            "insider_pct": 50.2,
+            "fii_pct": 18.0,
+            "dii_pct": 21.0,
+            "institution_pct": 39.0,
+        }
+
+    client._fetch_quote_summary = _fail_qs
+    client._fetch_timeseries_fundamentals = _ok_ts
+    client._fetch_screener_fundamentals = _ok_scr
+    try:
+        merged = asyncio.run(client.fetch_stock_fundamentals("RELIANCE"))
+    finally:
+        asyncio.run(client.close())
+
+    assert merged is not None
+    assert merged["trailing_pe"] == 21.5
+    assert merged["ev_to_ebitda"] == 9.8
+    assert merged["fcf_yield_pct"] == 4.0
+    assert merged["dividend_yield_pct"] == 1.1
+    assert merged["roce_pct"] == 14.5
+
+    analysis = build_stock_analysis(
+        symbol="RELIANCE",
+        stock_snapshot=_base_stock("RELIANCE", "ENERGY", 1340.0, mfm=0.25),
+        technical_summary=_base_tech(),
+        support_zones=[{"label": "S1", "low": 1300.0, "high": 1325.0, "strength": 3}],
+        resistance_zones=[{"label": "R1", "low": 1400.0, "high": 1430.0, "strength": 2}],
+        fundamentals=merged,
+        nse_info={"governance_alerts": []},
+    )
+    assert analysis["scores"]["fundamental_coverage_pct"] >= 50
+    val_rows = {r["key"]: r["value"] for r in analysis["tabs"]["valuation"]}
+    assert val_rows["pe"] != "—"
+    assert val_rows["ev_ebitda"] == "9.80x"
+    bs_rows = {r["key"]: r["value"] for r in analysis["tabs"]["balance_sheet"]}
+    assert "FII 18.00%" in bs_rows["institutional_own"]
+    assert "DII 21.00%" in bs_rows["institutional_own"]
+
+
+def test_fundamentals_cache_does_not_cache_none():
+    import asyncio
+    import time
+    import main
+
+    daily = [
+        {
+            "time": 1700000000 + i * 86400,
+            "open": 1300.0 + i,
+            "high": 1310.0 + i,
+            "low": 1295.0 + i,
+            "close": 1305.0 + i,
+            "volume": 1000000,
+        }
+        for i in range(60)
+    ]
+    main.daily_chart_cache["RELIANCE"] = (time.monotonic(), daily)
+    main.daily_chart_cache["^NSEI"] = (time.monotonic(), daily)
+    main.nse_stock_info_cache["RELIANCE"] = (time.monotonic(), {"governance_alerts": []})
+    main.participant_oi_cache = (time.monotonic(), {"fii_fut_long_pct": 50.0})
+    main.fundamentals_cache.pop("RELIANCE", None)
+
+    orig_intraday = main.yahoo.fetch_intraday_chart
+    orig_fund = main.yahoo.fetch_stock_fundamentals
+    calls = {"count": 0}
+
+    async def _fake_intraday(_sym: str):
+        return [{"time": daily[-1]["time"], "open": 1350.0, "high": 1360.0, "low": 1345.0, "close": 1355.0, "volume": 400000}]
+
+    async def _flaky_fund(_sym: str):
+        calls["count"] += 1
+        if calls["count"] == 1:
+            return None
+        return _strong_fundamentals(1355.0)
+
+    main.yahoo.fetch_intraday_chart = _fake_intraday
+    main.yahoo.fetch_stock_fundamentals = _flaky_fund
+    try:
+        res1 = asyncio.run(main.get_stock_analysis("RELIANCE"))
+        assert res1["scores"]["fundamental_coverage_pct"] == 0
+        assert "RELIANCE" not in main.fundamentals_cache
+
+        res2 = asyncio.run(main.get_stock_analysis("RELIANCE"))
+        assert calls["count"] == 2
+        assert res2["scores"]["fundamental_coverage_pct"] > 50
+        assert main.fundamentals_cache.get("RELIANCE", (0.0, None))[1] is not None
+    finally:
+        main.yahoo.fetch_intraday_chart = orig_intraday
+        main.yahoo.fetch_stock_fundamentals = orig_fund
+        main.fundamentals_cache.pop("RELIANCE", None)
+
+
 if __name__ == "__main__":
     test_invest_verdict()
     test_hold_and_average_verdict()
@@ -581,4 +890,8 @@ if __name__ == "__main__":
     test_yahoo_and_nse_parsers()
     test_main_endpoints_contract()
     test_cors_headers_for_render_and_trailing_slash_env()
+    test_yahoo_quote_summary_eps_trend_and_zero_placeholder()
+    test_yahoo_timeseries_and_screener_parsers()
+    test_fetch_stock_fundamentals_fallback_merge()
+    test_fundamentals_cache_does_not_cache_none()
     print("ALL STOCK ADVISOR TESTS PASSED")

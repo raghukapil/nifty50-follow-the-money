@@ -172,8 +172,8 @@ function MetricCard({ row }: { row: AdvisorMetricRow; key?: string }) {
 
 export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timeframeLabel = "today", onClose }: StockDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
-  const [chartTimeframe, setChartTimeframe] = useState<ChartTimeframe>("6m");
-  const [barInterval, setBarInterval] = useState<ChartBarInterval>("1d");
+  const [chartTimeframe, setChartTimeframe] = useState<ChartTimeframe>("1w");
+  const [barInterval, setBarInterval] = useState<ChartBarInterval>("15m");
   const [chartData, setChartData] = useState<StockChartData | null>(null);
   const [analysis, setAnalysis] = useState<StockAnalysisData | null>(null);
   const [analysisStatus, setAnalysisStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
@@ -192,8 +192,8 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
     setAnalysis(null);
     setAnalysisError(null);
     setActiveTab("valuation");
-    setChartTimeframe("6m");
-    setBarInterval("1d");
+    setChartTimeframe("1w");
+    setBarInterval("15m");
   }, [stock?.symbol]);
 
   useEffect(() => {
