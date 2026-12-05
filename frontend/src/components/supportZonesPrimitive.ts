@@ -52,11 +52,15 @@ class SupportZonesRenderer implements ISeriesPrimitivePaneRenderer {
       ctx.save();
       ctx.font = "600 10.5px Inter, system-ui, sans-serif";
       ctx.textBaseline = "middle";
+      const placedPillYs: number[] = [];
 
       for (const zone of this._zones) {
-        const yHigh = this._series.priceToCoordinate(zone.high);
-        const yLow = this._series.priceToCoordinate(zone.low);
-        if (yHigh === null || yLow === null) continue;
+        if (!Number.isFinite(zone.low) || !Number.isFinite(zone.high)) continue;
+        const zoneLow = Math.min(zone.low, zone.high);
+        const zoneHigh = Math.max(zone.low, zone.high);
+        const yHigh = this._series.priceToCoordinate(zoneHigh);
+        const yLow = this._series.priceToCoordinate(zoneLow);
+        if (yHigh === null || yLow === null || !Number.isFinite(yHigh) || !Number.isFinite(yLow)) continue;
 
         const rawTop = Math.min(yHigh, yLow);
         const rawHeight = Math.abs(yLow - yHigh);
@@ -82,7 +86,7 @@ class SupportZonesRenderer implements ISeriesPrimitivePaneRenderer {
         ctx.stroke();
         ctx.setLineDash([]);
 
-        const labelText = `${zone.label} ${formatZonePrice(zone.low)}–${formatZonePrice(zone.high)}`;
+        const labelText = `${zone.label} ${formatZonePrice(zoneLow)}–${formatZonePrice(zoneHigh)}`;
         const metrics = ctx.measureText(labelText);
         const padX = 6;
         const pillWidth = metrics.width + padX * 2;
@@ -92,7 +96,19 @@ class SupportZonesRenderer implements ISeriesPrimitivePaneRenderer {
             ? Math.max(8, width - pillWidth - 8)
             : 8;
         const rawPillY = bandHeight >= 20 ? bandTop + (bandHeight - pillHeight) / 2 : bandTop - pillHeight - 3;
-        const pillY = Math.max(4, Math.min(height - pillHeight - 4, rawPillY));
+        let pillY = Math.max(4, Math.min(height - pillHeight - 4, rawPillY));
+        for (const prevY of placedPillYs) {
+          if (Math.abs(pillY - prevY) < pillHeight + 3) {
+            const shiftedDown = prevY + pillHeight + 3;
+            const shiftedUp = prevY - pillHeight - 3;
+            if (shiftedDown <= height - pillHeight - 4) {
+              pillY = shiftedDown;
+            } else if (shiftedUp >= 4) {
+              pillY = shiftedUp;
+            }
+          }
+        }
+        placedPillYs.push(pillY);
 
         ctx.fillStyle = this._theme.badgeBackground;
         ctx.beginPath();
@@ -155,6 +171,11 @@ export class SupportZonesPrimitive implements ISeriesPrimitive<Time> {
 
   setZones(zones: SupportZone[]): void {
     this.zones = zones;
+    this._requestUpdate?.();
+  }
+
+  setTheme(theme: SupportZoneTheme): void {
+    this.theme = theme;
     this._requestUpdate?.();
   }
 

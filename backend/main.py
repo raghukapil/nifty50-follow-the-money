@@ -395,20 +395,63 @@ async def lifespan(_: FastAPI):
         await yahoo.close()
 
 
-app = FastAPI(title="Nifty 50 Follow the Money API", lifespan=lifespan)
-cors_origins = [
-    origin.strip()
-    for origin in os.getenv(
-        "CORS_ALLOWED_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173"
-    ).split(",")
-    if origin.strip()
-]
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=cors_origins,
-    allow_methods=["*"],
-    allow_headers=["*"],
+DEFAULT_CORS_ALLOWED_ORIGINS = "http://localhost:5173,http://127.0.0.1:5173"
+DEFAULT_CORS_ALLOWED_ORIGIN_REGEX = (
+    r"^https://nifty50-follow-the-money(?:-[a-z0-9-]+)?\.onrender\.com$"
 )
+
+
+def parse_cors_origins(raw: str) -> List[str]:
+    """Parse comma-separated CORS origins, stripping whitespace and trailing slashes."""
+    origins: List[str] = []
+    for item in raw.split(","):
+        cleaned = item.strip().rstrip("/")
+        if cleaned:
+            origins.append(cleaned)
+    return origins
+
+
+def resolve_cors_origin_regex(raw: Optional[str]) -> Optional[str]:
+    """Return configured CORS origin regex, defaulting to Render frontend origins."""
+    if raw is None:
+        return DEFAULT_CORS_ALLOWED_ORIGIN_REGEX
+    cleaned = raw.strip()
+    return cleaned or None
+
+
+def configure_cors(
+    target_app: FastAPI,
+    origins_raw: Optional[str] = None,
+    origin_regex_raw: Optional[str] = None,
+) -> tuple[List[str], Optional[str]]:
+    """Attach CORSMiddleware using CORS_ALLOWED_ORIGINS and CORS_ALLOWED_ORIGIN_REGEX."""
+    raw_origins = (
+        os.getenv("CORS_ALLOWED_ORIGINS", DEFAULT_CORS_ALLOWED_ORIGINS)
+        if origins_raw is None
+        else origins_raw
+    )
+    raw_regex = (
+        os.getenv("CORS_ALLOWED_ORIGIN_REGEX", DEFAULT_CORS_ALLOWED_ORIGIN_REGEX)
+        if origin_regex_raw is None
+        else origin_regex_raw
+    )
+    origins = parse_cors_origins(raw_origins)
+    origin_regex = resolve_cors_origin_regex(raw_regex)
+    target_app.add_middleware(
+        CORSMiddleware,
+        allow_origins=origins,
+        allow_origin_regex=origin_regex,
+        allow_methods=["*"],
+        allow_headers=["*"],
+    )
+    return origins, origin_regex
+
+
+app = FastAPI(title="Nifty 50 Follow the Money API", lifespan=lifespan)
+# Render deployment note: Render frontend origins (e.g. https://nifty50-follow-the-money-1.onrender.com)
+# are allowed out of the box via CORS_ALLOWED_ORIGIN_REGEX, while CORS_ALLOWED_ORIGINS covers localhost
+# and custom origins (whitespace and trailing slashes are stripped automatically).
+cors_origins, cors_origin_regex = configure_cors(app)
 
 
 @app.get("/api/snapshot")
@@ -597,7 +640,7 @@ async def get_stock_chart(
                 if datetime.fromtimestamp(int(bar["time"]), tz=IST).date() == last_day
             ]
 
-    if not candles and not daily_raw:
+    if not candles and not ordered_daily:
         raise HTTPException(status_code=502, detail="Chart data is unavailable for this stock.")
 
     stock_snap, _ = _find_stock_and_sector_snapshot(normalized)
