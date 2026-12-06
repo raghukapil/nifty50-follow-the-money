@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FiiDiiFlowChart, SectorAnalyticsChart } from "./components/AnalyticsCharts";
 import FlowField from "./components/FlowField";
 import StockDrawer from "./components/StockDrawer";
@@ -13,7 +13,10 @@ const WS_URL =
 const DEFAULT_INDICES: IndexMeta[] = [
   { key: "NIFTY 50", label: "Nifty 50" },
   { key: "BANK NIFTY", label: "Bank Nifty" },
+  { key: "NIFTY 500", label: "Nifty 500" },
 ];
+
+const INITIAL_TILE_LIMIT = 60;
 
 const TIMEFRAMES = [
   { key: "today", label: "Today" },
@@ -95,6 +98,7 @@ function DealsTable({ title, deals }: { title: string; deals: Array<Record<strin
 
 export default function App() {
   const [payload, setPayload] = useState<FlowSnapshot | null>(null);
+  const [loadingTodayIndex, setLoadingTodayIndex] = useState<boolean>(false);
   const [rangeSnapshot, setRangeSnapshot] = useState<FlowSnapshot | null>(null);
   const [loadingRange, setLoadingRange] = useState<boolean>(false);
   const [rangeError, setRangeError] = useState<string | null>(null);
@@ -122,6 +126,13 @@ export default function App() {
   const [stockQuery, setStockQuery] = useState<string>("");
   const [directionFilter, setDirectionFilter] = useState<FlowDirectionFilter>("ALL");
   const [stockSort, setStockSort] = useState<StockSortKey>("flow");
+  const [showAllStocks, setShowAllStocks] = useState<boolean>(false);
+
+  const prevTodaySelectionRef = useRef<{ index: IndexKey; timeframe: TimeframeKey }>({
+    index: "NIFTY 50",
+    timeframe: "today",
+  });
+  const emptyTodayAttemptedRef = useRef<Set<string>>(new Set());
 
   useLayoutEffect(() => {
     document.documentElement.dataset.theme = theme;
@@ -175,7 +186,24 @@ export default function App() {
         try {
           const data = JSON.parse(evt.data) as FlowSnapshot;
           if (data?.stocks?.length || data?.indices) {
-            setPayload(data);
+            setPayload((prev) => {
+              if (!prev?.indices || !data?.indices) return data;
+              const mergedIndices: Record<string, FlowSnapshot> = { ...data.indices };
+              for (const [key, prevSnap] of Object.entries(prev.indices) as Array<
+                [string, FlowSnapshot]
+              >) {
+                const nextSnap = mergedIndices[key];
+                if (
+                  prevSnap?.stocks?.length &&
+                  (!nextSnap || (!nextSnap.stocks?.length && !nextSnap.error))
+                ) {
+                  mergedIndices[key] = nextSnap?.index
+                    ? { ...prevSnap, index: nextSnap.index }
+                    : prevSnap;
+                }
+              }
+              return { ...data, indices: mergedIndices };
+            });
           }
         } catch {
           // Ignore non-JSON or malformed WebSocket frames
@@ -267,6 +295,105 @@ export default function App() {
     return selectedIndex === "NIFTY 50" ? payload : null;
   }, [payload, selectedIndex]);
 
+  const hasTodayStocks = (todaySnapshot?.stocks?.length ?? 0) > 0;
+  const hasPayload = payload !== null;
+
+  useEffect(() => {
+    if (hasTodayStocks) {
+      emptyTodayAttemptedRef.current.delete(selectedIndex);
+    }
+  }, [selectedIndex, hasTodayStocks]);
+
+  // Trigger on-demand snapshot fetch when switching index or when selected index has 0 constituents in "today" view
+  useEffect(() => {
+    const prev = prevTodaySelectionRef.current;
+    const selectionChanged =
+      prev.index !== selectedIndex || prev.timeframe !== timeframe;
+    prevTodaySelectionRef.current = { index: selectedIndex, timeframe };
+
+    if (timeframe !== "today") {
+      setLoadingTodayIndex(false);
+      return;
+    }
+
+    const needsEmptyFetch =
+      hasPayload &&
+      !hasTodayStocks &&
+      !emptyTodayAttemptedRef.current.has(selectedIndex);
+
+    if (!selectionChanged && !needsEmptyFetch) {
+      return;
+    }
+
+    if (selectionChanged) {
+      emptyTodayAttemptedRef.current.delete(selectedIndex);
+    }
+
+    let cancelled = false;
+    const controller = new AbortController();
+    setLoadingTodayIndex(true);
+
+    fetch(`${API_BASE}/api/snapshot?index=${encodeURIComponent(selectedIndex)}`, {
+      signal: controller.signal,
+    })
+      .then((r) => {
+        if (!r.ok) {
+          throw new Error(`Unable to load ${selectedIndex} snapshot (${r.status}).`);
+        }
+        return r.json() as Promise<FlowSnapshot>;
+      })
+      .then((data) => {
+        if (cancelled) return;
+        const incoming: FlowSnapshot = data?.indices?.[selectedIndex] ?? data;
+        if (!incoming?.stocks?.length) {
+          emptyTodayAttemptedRef.current.add(selectedIndex);
+        } else {
+          emptyTodayAttemptedRef.current.delete(selectedIndex);
+        }
+        setPayload((current) => {
+          if (!current) {
+            return {
+              ...incoming,
+              available_indices: data?.available_indices?.length
+                ? data.available_indices
+                : DEFAULT_INDICES,
+              indices: {
+                ...(data?.indices ?? {}),
+                [selectedIndex]: incoming,
+              },
+            };
+          }
+          return {
+            ...current,
+            ...(selectedIndex === "NIFTY 50" ? incoming : {}),
+            available_indices: data?.available_indices?.length
+              ? data.available_indices
+              : current.available_indices,
+            indices: {
+              ...(current.indices ?? {}),
+              ...(data?.indices ?? {}),
+              [selectedIndex]: incoming,
+            },
+          };
+        });
+      })
+      .catch(() => {
+        if (!cancelled && !controller.signal.aborted) {
+          emptyTodayAttemptedRef.current.add(selectedIndex);
+        }
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingTodayIndex(false);
+        }
+      });
+
+    return () => {
+      cancelled = true;
+      controller.abort();
+    };
+  }, [selectedIndex, timeframe, hasTodayStocks, hasPayload]);
+
   const snapshot: FlowSnapshot | null =
     timeframe === "today" ? todaySnapshot : rangeSnapshot ?? todaySnapshot;
 
@@ -313,10 +440,24 @@ export default function App() {
     });
   }, [sectorScopedStocks, stockQuery, directionFilter, stockSort]);
 
+  useEffect(() => {
+    setShowAllStocks(false);
+  }, [selectedIndex, focusSector, stockQuery, directionFilter]);
+
+  const hasSearchOrSectorFilter =
+    Boolean(focusSector) || stockQuery.trim().length > 0;
+  const canLimitTiles =
+    visibleTileStocks.length > INITIAL_TILE_LIMIT && !hasSearchOrSectorFilter;
+  const displayedTileStocks =
+    canLimitTiles && !showAllStocks
+      ? visibleTileStocks.slice(0, INITIAL_TILE_LIMIT)
+      : visibleTileStocks;
+
   const handleResetStockFilters = useCallback(() => {
     setStockQuery("");
     setDirectionFilter("ALL");
     setStockSort("flow");
+    setShowAllStocks(false);
     if (focusSector && !stocks.some((s) => s.sector === focusSector)) {
       setFocusSector(null);
     }
@@ -551,6 +692,11 @@ export default function App() {
               Loading {activeTimeframeLabel.toLowerCase()} flow…
             </span>
           )}
+          {!loadingRange && loadingTodayIndex && stocks.length === 0 && (
+            <span style={{ fontSize: 12.5, color: "var(--mute)" }}>
+              Loading {selectedIndexMeta.label} constituents…
+            </span>
+          )}
         </div>
 
         <div className="rgt">
@@ -635,8 +781,10 @@ export default function App() {
       )}
 
       {!snapshot || stocks.length === 0 ? (
-        <div className="card empty-state">
-          {snapshot?.error || `Connecting to live ${selectedIndexMeta.label} stream (${WS_URL})...`}
+        <div className="card empty-state" role="status">
+          {loadingTodayIndex
+            ? `Loading ${selectedIndexMeta.label} constituents…`
+            : snapshot?.error || `Connecting to live ${selectedIndexMeta.label} stream (${WS_URL})...`}
         </div>
       ) : (
         <>
@@ -989,11 +1137,27 @@ export default function App() {
                 <h2>
                   Strongest currents{focusSector ? ` · ${focusSector}` : ""}
                 </h2>
-                <span style={{ color: "var(--mute)", fontSize: 12.5 }}>
-                  {visibleTileStocks.length === sectorScopedStocks.length
-                    ? `${visibleTileStocks.length} stocks · click to inspect`
-                    : `${visibleTileStocks.length} of ${sectorScopedStocks.length} stocks · click to inspect`}
-                </span>
+                <div style={{ display: "flex", alignItems: "center", gap: 10, flexWrap: "wrap" }}>
+                  <span style={{ color: "var(--mute)", fontSize: 12.5 }}>
+                    {canLimitTiles && !showAllStocks
+                      ? `Showing ${displayedTileStocks.length} of ${visibleTileStocks.length} stocks · click to inspect`
+                      : visibleTileStocks.length === sectorScopedStocks.length
+                        ? `${visibleTileStocks.length} stocks · click to inspect`
+                        : `${visibleTileStocks.length} of ${sectorScopedStocks.length} stocks · click to inspect`}
+                  </span>
+                  {canLimitTiles && (
+                    <button
+                      type="button"
+                      className="ghost"
+                      style={{ padding: "5px 12px", fontSize: 12.5 }}
+                      onClick={() => setShowAllStocks((prev) => !prev)}
+                    >
+                      {showAllStocks
+                        ? "Show top 60"
+                        : `Show all ${visibleTileStocks.length} stocks`}
+                    </button>
+                  )}
+                </div>
               </div>
               <div className="stocks-toolbar">
                 <input
@@ -1049,7 +1213,7 @@ export default function App() {
                 </div>
               ) : (
                 <div className="tiles">
-                  {visibleTileStocks.map((st) => {
+                  {displayedTileStocks.map((st) => {
                     const isPos = st.est_flow_cr >= 0;
                     const hue = symbolHue(st.symbol);
                     const monoLetters = st.symbol.replace(/[^A-Z]/g, "").slice(0, 2);

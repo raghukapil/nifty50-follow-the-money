@@ -28,6 +28,36 @@ def load_indices_config() -> List[Dict[str, Any]]:
 
 INDICES_CONFIG: List[Dict[str, Any]] = load_indices_config()
 
+_INDUSTRY_KEYWORDS: Tuple[Tuple[Tuple[str, ...], str], ...] = (
+    (("DEFENCE", "DEFENSE", "AEROSPACE"), "DEFENCE"),
+    (("BANK",), "BANK"),
+    (("FINANC", "INSURANCE", "NBFC", "CAPITAL MARKET", "BROK", "EXCHANGE", "ASSET MANAGEMENT", "HOLDING"), "FINANCIALS"),
+    (("PHARMA", "HEALTH", "HOSPITAL", "DIAGNOSTIC", "MEDICAL", "BIOTECH"), "PHARMA"),
+    (("INFORMATION TECHNOLOGY", "IT -", "SOFTWARE", "COMPUTERS", "INTERNET", "E-COMMERCE", "TECH"), "IT"),
+    (("AUTO", "VEHICLE", "TRACTOR", "TYRE", "TIRE", "TWO WHEELER", "PASSENGER"), "AUTO"),
+    (("TELECOM",), "TELECOM"),
+    (("REALTY", "REAL ESTATE", "RESIDENTIAL", "COMMERCIAL PROJECT"), "REALTY"),
+    (("CHEMICAL", "FERTILIZER", "FERTILISER", "AGROCHEM", "PESTICIDE"), "CHEMICALS"),
+    (("OIL", "GAS", "PETROL", "ENERGY", "POWER", "COAL", "UTILITIES", "RENEWABLE", "FUEL"), "ENERGY"),
+    (("METAL", "STEEL", "ALUMINIUM", "ALUMINUM", "COPPER", "ZINC", "MINING", "IRON"), "METALS"),
+    (("CAPITAL GOODS", "ELECTRICAL EQUIPMENT", "HEAVY ELECTRICAL", "MACHINERY", "INDUSTRIAL", "ENGINEERING"), "CAPITAL GOODS"),
+    (("CONSTRUCTION", "INFRA", "CEMENT", "PORTS", "PORT ", "LOGISTICS", "TRANSPORT", "RAILWAY", "AIRPORT", "SHIPPING"), "INFRA"),
+    (("FMCG", "CONSUMER", "FOOD", "BEVERAGE", "PERSONAL", "HOUSEHOLD", "RETAIL", "TEXTILE", "APPAREL", "HOTEL", "LEISURE", "MEDIA", "JEWELLERY", "JEWELRY", "PAINT", "FOOTWEAR"), "CONSUMER"),
+)
+
+
+def _normalize_industry(industry: Any) -> Optional[str]:
+    """Map an NSE meta.industry string to a concise uppercase sector label."""
+    if not isinstance(industry, str):
+        return None
+    cleaned = " ".join(industry.strip().upper().split())
+    if not cleaned or cleaned in ("-", "NA", "N/A", "NONE", "OTHER"):
+        return None
+    for keywords, label in _INDUSTRY_KEYWORDS:
+        if any(kw in cleaned for kw in keywords):
+            return label
+    return cleaned[:24]
+
 
 def compute_stock_flow(raw: Dict[str, Any], sector_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Compute intraday Money Flow Multiplier and signed estimated flow (INR Cr)."""
@@ -60,10 +90,16 @@ def compute_stock_flow(raw: Dict[str, Any], sector_map: Optional[Dict[str, str]]
         est_flow_cr = traded_value_cr * mfm
         pressure_pct = min(100, max(8, round(abs(mfm) * 100)))
 
+    meta = raw.get("meta")
+    meta_dict = meta if isinstance(meta, dict) else {}
+    sector = raw.get("sector") or mapping.get(symbol)
+    if not sector:
+        sector = _normalize_industry(meta_dict.get("industry")) or "OTHER"
+
     return {
         "symbol": symbol,
-        "name": raw.get("name") or raw.get("meta", {}).get("companyName") or symbol,
-        "sector": raw.get("sector") or mapping.get(symbol, "OTHER"),
+        "name": raw.get("name") or meta_dict.get("companyName") or symbol,
+        "sector": sector,
         "price": round(price, 2),
         "prev_close": round(prev_close, 2),
         "day_low": round(day_low, 2),
