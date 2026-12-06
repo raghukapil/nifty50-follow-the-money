@@ -90,17 +90,34 @@ function dealVal(deal: Record<string, unknown>, keys: string[]): string {
   return found === undefined ? "—" : String(found);
 }
 
+type FootballPinKey = "bear" | "fair" | "bull" | "cmp";
+
+interface FootballPinDescriptor {
+  key: FootballPinKey;
+  label: string;
+  shortLabel: string;
+  value: number;
+  className: string;
+  accentColor: string;
+  vsCmpPct: number;
+  summary: string;
+}
+
 function ValuationFootballField({
   price,
   bear,
   fair,
   bull,
+  marginOfSafetyPct,
 }: {
   price: number;
   bear: number | null;
   fair: number | null;
   bull: number | null;
+  marginOfSafetyPct?: number | null;
 }) {
+  const [activePin, setActivePin] = useState<FootballPinKey | null>(null);
+
   if (fair == null && bear == null && bull == null) return null;
   const values = [price, bear, fair, bull].filter((v): v is number => v != null && v > 0);
   if (values.length < 2) return null;
@@ -112,6 +129,73 @@ function ValuationFootballField({
 
   const bandMin = bear != null && bull != null ? Math.min(bear, bull) : bear;
   const bandMax = bear != null && bull != null ? Math.max(bear, bull) : bull;
+  const bandPosPct =
+    bandMin != null && bandMax != null && bandMax > bandMin
+      ? Math.round(((price - bandMin) / (bandMax - bandMin)) * 100)
+      : null;
+
+  const pins: FootballPinDescriptor[] = [];
+  if (bear != null && bear > 0) {
+    const pct = ((bear - price) / Math.max(price, 0.01)) * 100;
+    pins.push({
+      key: "bear",
+      label: "Bear Case",
+      shortLabel: "Bear",
+      value: bear,
+      className: "is-bear",
+      accentColor: "var(--out)",
+      vsCmpPct: pct,
+      summary: pct <= 0 ? "Downside stress valuation buffer" : "Even stress case sits above CMP",
+    });
+  }
+  if (fair != null && fair > 0) {
+    const pct = ((fair - price) / Math.max(price, 0.01)) * 100;
+    const mosText =
+      marginOfSafetyPct != null ? ` · MoS ${formatSignedPct(marginOfSafetyPct)}` : "";
+    pins.push({
+      key: "fair",
+      label: "Base Fair Value",
+      shortLabel: "FV",
+      value: fair,
+      className: "is-fair",
+      accentColor: "var(--in)",
+      vsCmpPct: pct,
+      summary:
+        (fair >= price ? "Intrinsic base-case upside" : "Trading above base intrinsic value") +
+        mosText,
+    });
+  }
+  if (bull != null && bull > 0) {
+    const pct = ((bull - price) / Math.max(price, 0.01)) * 100;
+    pins.push({
+      key: "bull",
+      label: "Bull Case",
+      shortLabel: "Bull",
+      value: bull,
+      className: "is-bull",
+      accentColor: "var(--hi)",
+      vsCmpPct: pct,
+      summary: "Optimistic execution & multiple re-rating target",
+    });
+  }
+  pins.push({
+    key: "cmp",
+    label: "Current Market Price",
+    shortLabel: "CMP",
+    value: price,
+    className: "is-cmp",
+    accentColor: "var(--ink)",
+    vsCmpPct: 0,
+    summary:
+      bandPosPct != null
+        ? `${bandPosPct}% across Bear–Bull valuation band`
+        : "Live market reference price",
+  });
+
+  const selectedPin = pins.find((p) => p.key === activePin) ?? null;
+  const clampedTooltipLeft = selectedPin
+    ? Math.min(84, Math.max(16, pos(selectedPin.value)))
+    : 50;
 
   return (
     <div className="valuation-football-field">
@@ -123,31 +207,140 @@ function ValuationFootballField({
           </span>
         )}
       </div>
-      <div className="valuation-ff-track">
+      <div className="valuation-ff-track" style={{ position: "relative" }}>
         {bandMin != null && bandMax != null && (
           <div
             className="valuation-ff-band"
             style={{ left: `${pos(bandMin)}%`, width: `${Math.max(2, pos(bandMax) - pos(bandMin))}%` }}
           />
         )}
-        {bear != null && (
-          <span className="valuation-ff-pin is-bear" style={{ left: `${pos(bear)}%` }} title={`Bear ${formatPrice(bear)}`}>
-            <i>Bear {formatPrice(bear)}</i>
-          </span>
+        {pins.map((pin) => {
+          const isActive = activePin === pin.key;
+          return (
+            <button
+              key={pin.key}
+              type="button"
+              className={`valuation-ff-pin ${pin.className}${isActive ? " is-active" : ""}`}
+              style={{
+                left: `${pos(pin.value)}%`,
+                padding: 0,
+                appearance: "none",
+                cursor: "pointer",
+                zIndex: isActive ? 5 : pin.key === "cmp" ? 3 : 2,
+                transform: isActive
+                  ? "translate(-50%, -50%) scale(1.38)"
+                  : "translate(-50%, -50%)",
+                boxShadow: isActive
+                  ? `0 0 0 5px color-mix(in srgb, ${pin.accentColor} 24%, transparent)`
+                  : undefined,
+                transition: "transform 160ms ease, box-shadow 160ms ease",
+              }}
+              aria-label={`${pin.label} ${formatPrice(pin.value)}${pin.key !== "cmp" ? `, ${formatSignedPct(pin.vsCmpPct)} vs CMP` : ""}`}
+              onMouseEnter={() => setActivePin(pin.key)}
+              onMouseLeave={() => setActivePin((prev) => (prev === pin.key ? null : prev))}
+              onFocus={() => setActivePin(pin.key)}
+              onBlur={() => setActivePin((prev) => (prev === pin.key ? null : prev))}
+            >
+              <i>{pin.shortLabel} {formatPrice(pin.value)}</i>
+            </button>
+          );
+        })}
+
+        {selectedPin && (
+          <div
+            className="chart-tooltip"
+            role="tooltip"
+            style={{
+              position: "absolute",
+              left: `${clampedTooltipLeft}%`,
+              bottom: "calc(100% + 22px)",
+              transform: "translateX(-50%)",
+              minWidth: 190,
+              zIndex: 10,
+              pointerEvents: "none",
+              padding: "7px 10px",
+              borderRadius: 10,
+              border: "1px solid var(--glass-border, var(--line))",
+              background: "var(--glass-bg-strong, var(--panel))",
+              backdropFilter: "blur(14px)",
+              boxShadow: "0 10px 26px rgba(0, 0, 0, 0.24)",
+              fontSize: 11,
+              lineHeight: 1.4,
+              whiteSpace: "nowrap",
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10 }}>
+              <strong style={{ color: selectedPin.accentColor }}>{selectedPin.label}</strong>
+              <strong style={{ fontVariantNumeric: "tabular-nums" }}>{formatPrice(selectedPin.value)}</strong>
+            </div>
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 10, marginTop: 2, color: "var(--mute)" }}>
+              <span>{selectedPin.key === "cmp" ? "Live reference" : "vs CMP"}</span>
+              <span className={selectedPin.key === "cmp" ? "" : selectedPin.vsCmpPct >= 0 ? "up" : "dn"} style={{ fontWeight: 700 }}>
+                {selectedPin.key === "cmp"
+                  ? bandPosPct != null
+                    ? `${bandPosPct}% in band`
+                    : "CMP"
+                  : formatSignedPct(selectedPin.vsCmpPct)}
+              </span>
+            </div>
+          </div>
         )}
-        {fair != null && (
-          <span className="valuation-ff-pin is-fair" style={{ left: `${pos(fair)}%` }} title={`Fair ${formatPrice(fair)}`}>
-            <i>FV {formatPrice(fair)}</i>
-          </span>
+      </div>
+
+      <div
+        className="valuation-ff-readout"
+        role="status"
+        aria-live="polite"
+        style={{
+          marginTop: 14,
+          padding: "7px 11px",
+          borderRadius: 10,
+          border: "1px solid var(--glass-border, var(--line))",
+          background: "var(--glass-bg, var(--bg2))",
+          display: "flex",
+          alignItems: "center",
+          justifyContent: "space-between",
+          gap: 10,
+          flexWrap: "wrap",
+          fontSize: 11.5,
+          color: "var(--mute)",
+          transition: "border-color 160ms ease, background 160ms ease",
+        }}
+      >
+        {selectedPin ? (
+          <>
+            <span style={{ display: "inline-flex", alignItems: "center", gap: 8, color: "var(--ink)" }}>
+              <span
+                aria-hidden="true"
+                style={{
+                  width: 8,
+                  height: 8,
+                  borderRadius: 999,
+                  background: selectedPin.accentColor,
+                  display: "inline-block",
+                }}
+              />
+              <strong>{selectedPin.label}</strong>
+              <strong style={{ fontVariantNumeric: "tabular-nums" }}>{formatPrice(selectedPin.value)}</strong>
+              {selectedPin.key !== "cmp" && (
+                <span className={selectedPin.vsCmpPct >= 0 ? "up" : "dn"} style={{ fontWeight: 700 }}>
+                  ({formatSignedPct(selectedPin.vsCmpPct)} vs CMP)
+                </span>
+              )}
+            </span>
+            <span>{selectedPin.summary}</span>
+          </>
+        ) : (
+          <>
+            <span>Hover or focus Bear, CMP, FV, or Bull pins to inspect scenario targets</span>
+            {bandMin != null && bandMax != null && (
+              <span style={{ fontVariantNumeric: "tabular-nums" }}>
+                Band: <strong style={{ color: "var(--ink)" }}>{formatPrice(bandMin)}</strong> –{" "}
+                <strong style={{ color: "var(--ink)" }}>{formatPrice(bandMax)}</strong>
+              </span>
+            )}
+          </>
         )}
-        {bull != null && (
-          <span className="valuation-ff-pin is-bull" style={{ left: `${pos(bull)}%` }} title={`Bull ${formatPrice(bull)}`}>
-            <i>Bull {formatPrice(bull)}</i>
-          </span>
-        )}
-        <span className="valuation-ff-pin is-cmp" style={{ left: `${pos(price)}%` }} title={`CMP ${formatPrice(price)}`}>
-          <i>CMP {formatPrice(price)}</i>
-        </span>
       </div>
     </div>
   );
@@ -332,9 +525,10 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
       </header>
 
       {/* Band 2: Action Verdict Banner */}
-      <section className={`stock-verdict-banner ${analysis ? verdictTone(analysis.verdict) : ""}`} aria-label="Investment decision verdict">
+      <section className={`stock-verdict-banner ${analysis ? verdictTone(analysis.verdict) : ""}`} aria-label="Investment decision verdict" aria-live="polite">
         {analysisStatus === "loading" && !analysis ? (
           <div className="stock-verdict-state">
+            <span className="status-dot is-live" aria-hidden="true" />
             <span>Computing fundamental, technical &amp; institutional verdict for {stock.symbol}…</span>
           </div>
         ) : analysisStatus === "error" && !analysis ? (
@@ -461,21 +655,48 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
             <div className="stock-info-row">
               <span>Hard stop</span>
               <strong className="dn">
-                {analysis.playbook.hard_stop != null ? formatPrice(analysis.playbook.hard_stop) : "—"}
+                {analysis.playbook.hard_stop != null ? (
+                  <>
+                    {formatPrice(analysis.playbook.hard_stop)}
+                    {stock.price > 0 && (
+                      <small style={{ marginLeft: 5, fontWeight: 500, opacity: 0.8 }}>
+                        ({formatSignedPct(((analysis.playbook.hard_stop - stock.price) / stock.price) * 100)})
+                      </small>
+                    )}
+                  </>
+                ) : "—"}
               </strong>
             </div>
             <p className="playbook-rule-note">{analysis.playbook.hard_stop_rule}</p>
             <div className="stock-info-row">
               <span>Regime stop</span>
               <strong>
-                {analysis.playbook.regime_stop != null ? formatPrice(analysis.playbook.regime_stop) : "—"}
+                {analysis.playbook.regime_stop != null ? (
+                  <>
+                    {formatPrice(analysis.playbook.regime_stop)}
+                    {stock.price > 0 && (
+                      <small style={{ marginLeft: 5, fontWeight: 500, color: "var(--mute)" }}>
+                        ({formatSignedPct(((analysis.playbook.regime_stop - stock.price) / stock.price) * 100)})
+                      </small>
+                    )}
+                  </>
+                ) : "—"}
               </strong>
             </div>
             <p className="playbook-rule-note">{analysis.playbook.regime_stop_rule}</p>
             <div className="stock-info-row">
               <span>Trim trigger</span>
               <strong>
-                {analysis.playbook.trailing_trim_price != null ? formatPrice(analysis.playbook.trailing_trim_price) : "—"}
+                {analysis.playbook.trailing_trim_price != null ? (
+                  <>
+                    {formatPrice(analysis.playbook.trailing_trim_price)}
+                    {stock.price > 0 && (
+                      <small style={{ marginLeft: 5, fontWeight: 500, color: "var(--mute)" }}>
+                        ({formatSignedPct(((analysis.playbook.trailing_trim_price - stock.price) / stock.price) * 100)})
+                      </small>
+                    )}
+                  </>
+                ) : "—"}
               </strong>
             </div>
             <p className="playbook-rule-note">{analysis.playbook.trailing_trim_rule}</p>
@@ -680,22 +901,46 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
       {/* Band 5: 5-Tab Sector-Aware Research Deck */}
       <section className="stock-research-deck" aria-label="Institutional parameter research deck">
         <div className="stock-research-head">
-          <div className="research-tabs" role="tablist" aria-label="Research parameter pillars">
-            {RESEARCH_TABS.map((tab) => (
-              <button
-                key={tab.key}
-                type="button"
-                role="tab"
-                aria-selected={activeTab === tab.key}
-                className={`research-tab-btn ${activeTab === tab.key ? "is-active" : ""}`}
-                onClick={() => setActiveTab(tab.key)}
-              >
-                <span>{tab.label}</span>
-                {tab.key === "red_flags_catalysts" && (analysis?.red_flag_count ?? 0) > 0 && (
-                  <span className="research-tab-badge">{analysis?.red_flag_count}</span>
-                )}
-              </button>
-            ))}
+          <div
+            className="research-tabs"
+            role="tablist"
+            aria-label="Research parameter pillars"
+            onKeyDown={(event) => {
+              const currentIdx = RESEARCH_TABS.findIndex((t) => t.key === activeTab);
+              if (currentIdx < 0) return;
+              let nextIdx = currentIdx;
+              if (event.key === "ArrowRight") nextIdx = (currentIdx + 1) % RESEARCH_TABS.length;
+              else if (event.key === "ArrowLeft") nextIdx = (currentIdx - 1 + RESEARCH_TABS.length) % RESEARCH_TABS.length;
+              else if (event.key === "Home") nextIdx = 0;
+              else if (event.key === "End") nextIdx = RESEARCH_TABS.length - 1;
+              else return;
+              event.preventDefault();
+              const nextTab = RESEARCH_TABS[nextIdx];
+              setActiveTab(nextTab.key);
+              document.getElementById(`research-tab-${nextTab.key}`)?.focus();
+            }}
+          >
+            {RESEARCH_TABS.map((tab) => {
+              const isSelected = activeTab === tab.key;
+              return (
+                <button
+                  key={tab.key}
+                  id={`research-tab-${tab.key}`}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  aria-controls={`research-panel-${tab.key}`}
+                  tabIndex={isSelected ? 0 : -1}
+                  className={`research-tab-btn ${isSelected ? "is-active" : ""}`}
+                  onClick={() => setActiveTab(tab.key)}
+                >
+                  <span>{tab.label}</span>
+                  {tab.key === "red_flags_catalysts" && (analysis?.red_flag_count ?? 0) > 0 && (
+                    <span className="research-tab-badge">{analysis?.red_flag_count}</span>
+                  )}
+                </button>
+              );
+            })}
           </div>
           {analysis && (
             <div className="research-deck-meta">
@@ -710,13 +955,20 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
         </div>
 
         {analysis ? (
-          <div className="stock-research-body" role="tabpanel">
+          <div
+            key={activeTab}
+            id={`research-panel-${activeTab}`}
+            className="stock-research-body"
+            role="tabpanel"
+            aria-labelledby={`research-tab-${activeTab}`}
+          >
             {activeTab === "valuation" && (
               <ValuationFootballField
                 price={stock.price}
                 bear={analysis.valuation_summary.bear_value}
                 fair={analysis.valuation_summary.fair_value}
                 bull={analysis.valuation_summary.bull_value}
+                marginOfSafetyPct={analysis.valuation_summary.margin_of_safety_pct}
               />
             )}
 
@@ -739,26 +991,34 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
                         <tr><th>Type</th><th>Date</th><th>Client</th><th>Side</th><th>Qty</th><th>Price</th></tr>
                       </thead>
                       <tbody>
-                        {(analysis.block_deals ?? []).map((deal, idx) => (
-                          <tr key={`blk-${idx}`}>
-                            <td><span className="research-source-tag is-live">BLOCK</span></td>
-                            <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>
-                            <td>{dealVal(deal, ["clientName", "client_name", "client"])}</td>
-                            <td>{dealVal(deal, ["buySell", "buy_sell", "transactionType", "side"])}</td>
-                            <td>{dealVal(deal, ["quantity", "qty"])}</td>
-                            <td>{dealVal(deal, ["price", "tradePrice", "trade_price"])}</td>
-                          </tr>
-                        ))}
-                        {(analysis.bulk_deals ?? []).map((deal, idx) => (
-                          <tr key={`bulk-${idx}`}>
-                            <td><span className="research-source-tag is-live">BULK</span></td>
-                            <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>
-                            <td>{dealVal(deal, ["clientName", "client_name", "client"])}</td>
-                            <td>{dealVal(deal, ["buySell", "buy_sell", "transactionType", "side"])}</td>
-                            <td>{dealVal(deal, ["quantity", "qty"])}</td>
-                            <td>{dealVal(deal, ["price", "tradePrice", "trade_price"])}</td>
-                          </tr>
-                        ))}
+                        {(analysis.block_deals ?? []).map((deal, idx) => {
+                          const side = dealVal(deal, ["buySell", "buy_sell", "transactionType", "side"]);
+                          const sideUpper = side.toUpperCase();
+                          return (
+                            <tr key={`blk-${idx}`}>
+                              <td><span className="research-source-tag is-live">BLOCK</span></td>
+                              <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>
+                              <td>{dealVal(deal, ["clientName", "client_name", "client"])}</td>
+                              <td className={sideUpper.includes("BUY") ? "up" : sideUpper.includes("SELL") ? "dn" : ""}>{side}</td>
+                              <td>{dealVal(deal, ["quantity", "qty"])}</td>
+                              <td>{dealVal(deal, ["price", "tradePrice", "trade_price"])}</td>
+                            </tr>
+                          );
+                        })}
+                        {(analysis.bulk_deals ?? []).map((deal, idx) => {
+                          const side = dealVal(deal, ["buySell", "buy_sell", "transactionType", "side"]);
+                          const sideUpper = side.toUpperCase();
+                          return (
+                            <tr key={`bulk-${idx}`}>
+                              <td><span className="research-source-tag is-live">BULK</span></td>
+                              <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>
+                              <td>{dealVal(deal, ["clientName", "client_name", "client"])}</td>
+                              <td className={sideUpper.includes("BUY") ? "up" : sideUpper.includes("SELL") ? "dn" : ""}>{side}</td>
+                              <td>{dealVal(deal, ["quantity", "qty"])}</td>
+                              <td>{dealVal(deal, ["price", "tradePrice", "trade_price"])}</td>
+                            </tr>
+                          );
+                        })}
                       </tbody>
                     </table>
                   </div>

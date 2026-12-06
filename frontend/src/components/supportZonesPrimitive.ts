@@ -13,9 +13,12 @@ import type { SupportZone } from "../types";
 
 export interface SupportZoneTheme {
   fillColor: string;
+  fillEdgeColor?: string;
   borderColor: string;
   badgeBackground: string;
   textColor: string;
+  sheenColor?: string;
+  shadowColor?: string;
   badgeAlign?: "left" | "right";
 }
 
@@ -70,12 +73,17 @@ class SupportZonesRenderer implements ISeriesPrimitivePaneRenderer {
 
         if (bandBottom < 0 || bandTop > height) continue;
 
-        ctx.fillStyle = this._theme.fillColor;
+        const edgeFill = this._theme.fillEdgeColor ?? this._theme.fillColor;
+        const zoneGradient = ctx.createLinearGradient(0, bandTop, 0, bandBottom);
+        zoneGradient.addColorStop(0, edgeFill);
+        zoneGradient.addColorStop(0.5, this._theme.fillColor);
+        zoneGradient.addColorStop(1, edgeFill);
+        ctx.fillStyle = zoneGradient;
         ctx.fillRect(0, bandTop, width, bandHeight);
 
         ctx.strokeStyle = this._theme.borderColor;
         ctx.lineWidth = 1;
-        ctx.setLineDash([4, 4]);
+        ctx.setLineDash([5, 4]);
         ctx.beginPath();
         ctx.moveTo(0, Math.round(bandTop) + 0.5);
         ctx.lineTo(width, Math.round(bandTop) + 0.5);
@@ -88,39 +96,63 @@ class SupportZonesRenderer implements ISeriesPrimitivePaneRenderer {
 
         const labelText = `${zone.label} ${formatZonePrice(zoneLow)}–${formatZonePrice(zoneHigh)}`;
         const metrics = ctx.measureText(labelText);
-        const padX = 6;
-        const pillWidth = metrics.width + padX * 2;
-        const pillHeight = 16;
+        const padX = 8;
+        const dotRadius = 2.5;
+        const dotGap = 6;
+        const pillHeight = 18;
+        const pillRadius = pillHeight / 2;
+        const pillWidth = metrics.width + padX * 2 + dotRadius * 2 + dotGap;
         const pillX =
           this._theme.badgeAlign === "right"
             ? Math.max(8, width - pillWidth - 8)
             : 8;
-        const rawPillY = bandHeight >= 20 ? bandTop + (bandHeight - pillHeight) / 2 : bandTop - pillHeight - 3;
-        let pillY = Math.max(4, Math.min(height - pillHeight - 4, rawPillY));
+        const rawPillY = bandHeight >= 22 ? bandTop + (bandHeight - pillHeight) / 2 : bandTop - pillHeight - 4;
+        let pillY = Math.max(6, Math.min(height - pillHeight - 6, rawPillY));
         for (const prevY of placedPillYs) {
-          if (Math.abs(pillY - prevY) < pillHeight + 3) {
-            const shiftedDown = prevY + pillHeight + 3;
-            const shiftedUp = prevY - pillHeight - 3;
-            if (shiftedDown <= height - pillHeight - 4) {
+          if (Math.abs(pillY - prevY) < pillHeight + 4) {
+            const shiftedDown = prevY + pillHeight + 4;
+            const shiftedUp = prevY - pillHeight - 4;
+            if (shiftedDown <= height - pillHeight - 6) {
               pillY = shiftedDown;
-            } else if (shiftedUp >= 4) {
+            } else if (shiftedUp >= 6) {
               pillY = shiftedUp;
             }
           }
         }
         placedPillYs.push(pillY);
 
+        ctx.save();
+        ctx.shadowColor = this._theme.shadowColor ?? "rgba(0, 0, 0, 0.2)";
+        ctx.shadowBlur = 10;
+        ctx.shadowOffsetY = 2;
         ctx.fillStyle = this._theme.badgeBackground;
         ctx.beginPath();
-        ctx.roundRect(pillX, pillY, pillWidth, pillHeight, 4);
+        ctx.roundRect(pillX, pillY, pillWidth, pillHeight, pillRadius);
         ctx.fill();
+        ctx.restore();
 
         ctx.strokeStyle = this._theme.borderColor;
         ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.roundRect(pillX + 0.5, pillY + 0.5, pillWidth - 1, pillHeight - 1, pillRadius);
         ctx.stroke();
 
+        ctx.strokeStyle = this._theme.sheenColor ?? "rgba(255, 255, 255, 0.16)";
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        ctx.moveTo(pillX + pillRadius, pillY + 1.25);
+        ctx.lineTo(pillX + pillWidth - pillRadius, pillY + 1.25);
+        ctx.stroke();
+
+        const dotX = pillX + padX + dotRadius;
+        const dotY = pillY + pillHeight / 2;
         ctx.fillStyle = this._theme.textColor;
-        ctx.fillText(labelText, pillX + padX, pillY + pillHeight / 2 + 0.5);
+        ctx.beginPath();
+        ctx.arc(dotX, dotY, dotRadius, 0, Math.PI * 2);
+        ctx.fill();
+
+        ctx.fillStyle = this._theme.textColor;
+        ctx.fillText(labelText, dotX + dotRadius + dotGap, dotY + 0.5);
       }
 
       ctx.restore();

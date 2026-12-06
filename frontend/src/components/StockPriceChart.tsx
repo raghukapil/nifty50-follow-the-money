@@ -4,14 +4,16 @@ import {
   CrosshairMode,
   LineStyle,
   createChart,
+  type IChartApi,
   type IPriceLine,
   type ISeriesApi,
+  type MouseEventParams,
   type SeriesMarker,
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
 import type { ChartCandle, MovingAveragePoint, StockChartData } from "../types";
-import { formatPrice } from "../utils/format";
+import { formatPct, formatPrice } from "../utils/format";
 import { SupportZonesPrimitive, type SupportZoneTheme } from "./supportZonesPrimitive";
 
 export type ChartTimeframe = "1y" | "6m" | "3m" | "1w";
@@ -43,10 +45,12 @@ interface StockPriceChartProps {
 }
 
 interface ChartRefs {
+  chart: IChartApi | null;
   ma20Series: ISeriesApi<"Line"> | null;
   ma50Series: ISeriesApi<"Line"> | null;
   ma200Series: ISeriesApi<"Line"> | null;
   candleSeries: ISeriesApi<"Candlestick"> | null;
+  volumeSeries: ISeriesApi<"Histogram"> | null;
   supportPrimitive: SupportZonesPrimitive | null;
   resistancePrimitive: SupportZonesPrimitive | null;
   intradayMaLines: IPriceLine[];
@@ -144,9 +148,72 @@ function sanitizeMaPoints(points: MovingAveragePoint[] | undefined, startTime: n
     .map(([time, value]) => ({ time: time as UTCTimestamp, value }));
 }
 
+const IST_HUD_DATE_FMT = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata",
+  day: "2-digit",
+  month: "short",
+  year: "numeric",
+});
+
+const IST_HUD_INTRADAY_FMT = new Intl.DateTimeFormat("en-IN", {
+  timeZone: "Asia/Kolkata",
+  day: "2-digit",
+  month: "short",
+  hour: "2-digit",
+  minute: "2-digit",
+  hour12: false,
+});
+
+function formatHudTimestamp(unixSeconds: number, isIntraday: boolean): string {
+  const date = new Date(unixSeconds * 1000);
+  return isIntraday ? IST_HUD_INTRADAY_FMT.format(date) : IST_HUD_DATE_FMT.format(date);
+}
+
+function formatCompactVolume(vol: number): string {
+  if (!Number.isFinite(vol) || vol <= 0) return "0";
+  if (vol >= 1e9) return `${(vol / 1e9).toFixed(2)}B`;
+  if (vol >= 1e6) return `${(vol / 1e6).toFixed(2)}M`;
+  if (vol >= 1e3) return `${(vol / 1e3).toFixed(1)}K`;
+  return Math.round(vol).toLocaleString("en-IN");
+}
+
+function withAlpha(color: string, alpha: number): string {
+  const trimmed = color.trim();
+  if (trimmed.startsWith("#")) {
+    const hex = trimmed.slice(1);
+    const full =
+      hex.length === 3
+        ? hex
+            .split("")
+            .map((ch) => ch + ch)
+            .join("")
+        : hex.slice(0, 6);
+    if (full.length === 6) {
+      const r = Number.parseInt(full.slice(0, 2), 16);
+      const g = Number.parseInt(full.slice(2, 4), 16);
+      const b = Number.parseInt(full.slice(4, 6), 16);
+      if (Number.isFinite(r) && Number.isFinite(g) && Number.isFinite(b)) {
+        return `rgba(${r}, ${g}, ${b}, ${alpha})`;
+      }
+    }
+  }
+  const rgbMatch = /^rgba?\(\s*([\d.]+)[,\s]+([\d.]+)[,\s]+([\d.]+)/i.exec(trimmed);
+  if (rgbMatch) {
+    return `rgba(${rgbMatch[1]}, ${rgbMatch[2]}, ${rgbMatch[3]}, ${alpha})`;
+  }
+  return trimmed;
+}
+
+function isLightThemeActive(): boolean {
+  const explicit = document.documentElement.dataset.theme;
+  if (explicit === "light") return true;
+  if (explicit === "dark") return false;
+  return window.matchMedia?.("(prefers-color-scheme: light)").matches ?? false;
+}
+
 function getChartPalette() {
   const styles = getComputedStyle(document.documentElement);
-  const isLight = window.matchMedia?.("(prefers-color-scheme: light)").matches ?? false;
+  const isLight = isLightThemeActive();
   const panel = styles.getPropertyValue("--panel").trim() || (isLight ? "#ffffff" : "#0c2631");
   const ink = styles.getPropertyValue("--ink").trim() || (isLight ? "#082631" : "#e4f4f1");
   const line = styles.getPropertyValue("--line").trim() || (isLight ? "#c2dad6" : "#1a4553");
@@ -154,43 +221,80 @@ function getChartPalette() {
   const down = styles.getPropertyValue("--out").trim() || (isLight ? "#d03452" : "#ff6b81");
   const hi = styles.getPropertyValue("--hi").trim() || (isLight ? "#a86f00" : "#ffd166");
 
+  const gridLine = isLight ? "rgba(8, 38, 49, 0.065)" : "rgba(226, 244, 241, 0.065)";
+  const scaleBorder = isLight ? "rgba(8, 38, 49, 0.14)" : "rgba(226, 244, 241, 0.14)";
+  const crosshairColor = isLight ? "rgba(8, 38, 49, 0.28)" : "rgba(226, 244, 241, 0.28)";
+  const crosshairLabelBg = isLight ? "#0f2c38" : "#123442";
+  const volumeUp = withAlpha(up, 0.36);
+  const volumeDown = withAlpha(down, 0.36);
+
   const ma20Color = isLight ? "#0284c7" : "#38bdf8";
   const ma50Color = isLight ? "#d97706" : "#fbbf24";
   const ma200Color = isLight ? "#7c3aed" : "#c084fc";
 
   const supportTheme: SupportZoneTheme = isLight
     ? {
-        fillColor: "rgba(6, 127, 107, 0.11)",
-        borderColor: "rgba(6, 127, 107, 0.45)",
-        badgeBackground: "rgba(255, 255, 255, 0.9)",
+        fillColor: "rgba(6, 127, 107, 0.10)",
+        fillEdgeColor: "rgba(6, 127, 107, 0.03)",
+        borderColor: "rgba(6, 127, 107, 0.42)",
+        badgeBackground: "rgba(255, 255, 255, 0.80)",
         textColor: "#067f6b",
+        sheenColor: "rgba(255, 255, 255, 0.70)",
+        shadowColor: "rgba(8, 38, 49, 0.12)",
         badgeAlign: "left",
       }
     : {
-        fillColor: "rgba(56, 240, 200, 0.12)",
-        borderColor: "rgba(56, 240, 200, 0.48)",
-        badgeBackground: "rgba(6, 24, 31, 0.88)",
+        fillColor: "rgba(56, 240, 200, 0.11)",
+        fillEdgeColor: "rgba(56, 240, 200, 0.03)",
+        borderColor: "rgba(56, 240, 200, 0.44)",
+        badgeBackground: "rgba(8, 28, 38, 0.78)",
         textColor: "#38f0c8",
+        sheenColor: "rgba(255, 255, 255, 0.18)",
+        shadowColor: "rgba(0, 0, 0, 0.34)",
         badgeAlign: "left",
       };
 
   const resistanceTheme: SupportZoneTheme = isLight
     ? {
-        fillColor: "rgba(208, 52, 82, 0.10)",
-        borderColor: "rgba(208, 52, 82, 0.45)",
-        badgeBackground: "rgba(255, 255, 255, 0.9)",
+        fillColor: "rgba(208, 52, 82, 0.09)",
+        fillEdgeColor: "rgba(208, 52, 82, 0.025)",
+        borderColor: "rgba(208, 52, 82, 0.42)",
+        badgeBackground: "rgba(255, 255, 255, 0.80)",
         textColor: "#d03452",
+        sheenColor: "rgba(255, 255, 255, 0.70)",
+        shadowColor: "rgba(8, 38, 49, 0.12)",
         badgeAlign: "right",
       }
     : {
-        fillColor: "rgba(255, 107, 129, 0.11)",
-        borderColor: "rgba(255, 107, 129, 0.48)",
-        badgeBackground: "rgba(6, 24, 31, 0.88)",
+        fillColor: "rgba(255, 107, 129, 0.10)",
+        fillEdgeColor: "rgba(255, 107, 129, 0.03)",
+        borderColor: "rgba(255, 107, 129, 0.44)",
+        badgeBackground: "rgba(8, 28, 38, 0.78)",
         textColor: "#ff6b81",
+        sheenColor: "rgba(255, 255, 255, 0.18)",
+        shadowColor: "rgba(0, 0, 0, 0.34)",
         badgeAlign: "right",
       };
 
-  return { panel, ink, line, up, down, hi, ma20Color, ma50Color, ma200Color, supportTheme, resistanceTheme };
+  return {
+    panel,
+    ink,
+    line,
+    up,
+    down,
+    hi,
+    gridLine,
+    scaleBorder,
+    crosshairColor,
+    crosshairLabelBg,
+    volumeUp,
+    volumeDown,
+    ma20Color,
+    ma50Color,
+    ma200Color,
+    supportTheme,
+    resistanceTheme,
+  };
 }
 
 export default function StockPriceChart({
@@ -209,21 +313,25 @@ export default function StockPriceChart({
 }: StockPriceChartProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRefs = useRef<ChartRefs>({
+    chart: null,
     ma20Series: null,
     ma50Series: null,
     ma200Series: null,
     candleSeries: null,
+    volumeSeries: null,
     supportPrimitive: null,
     resistancePrimitive: null,
     intradayMaLines: [],
     levelLines: [],
   });
+  const lastAppliedThemeNonceRef = useRef<number>(0);
 
   const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
   const [errorMessage, setErrorMessage] = useState<string | null>(null);
   const [chartData, setChartData] = useState<StockChartData | null>(null);
   const [attempt, setAttempt] = useState(0);
   const [colorSchemeNonce, setColorSchemeNonce] = useState(0);
+  const [hoveredBar, setHoveredBar] = useState<{ candle: ChartCandle; prevClose: number | null } | null>(null);
   const onChartDataLoadedRef = useRef(onChartDataLoaded);
   onChartDataLoadedRef.current = onChartDataLoaded;
   const [overlays, setOverlays] = useState<OverlayVisibility>({
@@ -237,11 +345,27 @@ export default function StockPriceChart({
   });
 
   useEffect(() => {
+    const bump = () => setColorSchemeNonce((n) => n + 1);
     const mq = window.matchMedia?.("(prefers-color-scheme: light)");
-    if (!mq) return;
-    const onChange = () => setColorSchemeNonce((n) => n + 1);
-    mq.addEventListener("change", onChange);
-    return () => mq.removeEventListener("change", onChange);
+    mq?.addEventListener("change", bump);
+
+    const observer = new MutationObserver((mutations) => {
+      for (const mutation of mutations) {
+        if (mutation.type === "attributes" && mutation.attributeName === "data-theme") {
+          bump();
+          break;
+        }
+      }
+    });
+    observer.observe(document.documentElement, {
+      attributes: true,
+      attributeFilter: ["data-theme"],
+    });
+
+    return () => {
+      mq?.removeEventListener("change", bump);
+      observer.disconnect();
+    };
   }, []);
 
   useEffect(() => {
@@ -300,6 +424,9 @@ export default function StockPriceChart({
     return [];
   }, [chartData, timeframe, barInterval]);
 
+  const activeCandlesRef = useRef<ChartCandle[]>(activeCandles);
+  activeCandlesRef.current = activeCandles;
+
   const dealMarkers = useMemo<SeriesMarker<Time>[]>(() => {
     if (barInterval !== "1d" || !activeCandles.length) return [];
     const palette = getChartPalette();
@@ -333,13 +460,16 @@ export default function StockPriceChart({
   }, [activeCandles, barInterval, bulkDeals, blockDeals, colorSchemeNonce]);
 
   useEffect(() => {
+    setHoveredBar(null);
     const host = hostRef.current;
     if (!host || !chartData || status !== "ready" || !activeCandles.length) {
       chartRefs.current = {
+        chart: null,
         ma20Series: null,
         ma50Series: null,
         ma200Series: null,
         candleSeries: null,
+        volumeSeries: null,
         supportPrimitive: null,
         resistancePrimitive: null,
         intradayMaLines: [],
@@ -350,26 +480,37 @@ export default function StockPriceChart({
 
     const palette = getChartPalette();
     const isIntraday = barInterval !== "1d";
+    lastAppliedThemeNonceRef.current = colorSchemeNonce;
 
     const chart = createChart(host, {
       width: host.clientWidth || 600,
       height: host.clientHeight || 420,
       layout: {
-        background: { type: ColorType.Solid, color: palette.panel },
+        background: { type: ColorType.Solid, color: "transparent" },
         textColor: palette.ink,
         fontFamily: "Inter, system-ui, sans-serif",
       },
       grid: {
-        vertLines: { color: palette.line },
-        horzLines: { color: palette.line },
+        vertLines: { color: palette.gridLine },
+        horzLines: { color: palette.gridLine },
       },
-      rightPriceScale: { borderColor: palette.line },
+      rightPriceScale: { borderColor: palette.scaleBorder },
       timeScale: {
-        borderColor: palette.line,
+        borderColor: palette.scaleBorder,
         timeVisible: isIntraday,
         secondsVisible: false,
       },
-      crosshair: { mode: CrosshairMode.Normal },
+      crosshair: {
+        mode: CrosshairMode.Normal,
+        vertLine: {
+          color: palette.crosshairColor,
+          labelBackgroundColor: palette.crosshairLabelBg,
+        },
+        horzLine: {
+          color: palette.crosshairColor,
+          labelBackgroundColor: palette.crosshairLabelBg,
+        },
+      },
     });
 
     const candleSeries = chart.addCandlestickSeries({
@@ -399,7 +540,7 @@ export default function StockPriceChart({
       activeCandles.map((candle) => ({
         time: candle.time as UTCTimestamp,
         value: candle.volume,
-        color: candle.close >= candle.open ? `${palette.up}66` : `${palette.down}66`,
+        color: candle.close >= candle.open ? palette.volumeUp : palette.volumeDown,
       })),
     );
     volumeSeries.priceScale().applyOptions({ scaleMargins: { top: 0.84, bottom: 0 } });
@@ -510,15 +651,36 @@ export default function StockPriceChart({
     candleSeries.setMarkers(overlays.events ? dealMarkers : []);
 
     chartRefs.current = {
+      chart,
       ma20Series,
       ma50Series,
       ma200Series,
       candleSeries,
+      volumeSeries,
       supportPrimitive,
       resistancePrimitive,
       intradayMaLines,
       levelLines,
     };
+
+    const candleLookup = new Map<number, { candle: ChartCandle; prevClose: number | null }>();
+    for (let i = 0; i < activeCandles.length; i += 1) {
+      const candle = activeCandles[i];
+      candleLookup.set(candle.time, {
+        candle,
+        prevClose: i > 0 ? activeCandles[i - 1].close : null,
+      });
+    }
+
+    const handleCrosshairMove = (param: MouseEventParams<Time>) => {
+      if (!param.point || param.point.x < 0 || param.point.y < 0 || param.time == null) {
+        setHoveredBar(null);
+        return;
+      }
+      const hit = candleLookup.get(Number(param.time));
+      setHoveredBar(hit ?? null);
+    };
+    chart.subscribeCrosshairMove(handleCrosshairMove);
 
     chart.timeScale().fitContent();
 
@@ -533,27 +695,72 @@ export default function StockPriceChart({
     resizeObserver.observe(host);
 
     return () => {
+      chart.unsubscribeCrosshairMove(handleCrosshairMove);
       resizeObserver.disconnect();
       chart.remove();
       chartRefs.current = {
+        chart: null,
         ma20Series: null,
         ma50Series: null,
         ma200Series: null,
         candleSeries: null,
+        volumeSeries: null,
         supportPrimitive: null,
         resistancePrimitive: null,
         intradayMaLines: [],
         levelLines: [],
       };
     };
-  }, [chartData, status, timeframe, barInterval, activeCandles, colorSchemeNonce]);
+  }, [chartData, status, timeframe, barInterval, activeCandles]);
 
-  // Toggle overlays & advisory price lines smoothly without resetting zoom/pan
+  // Toggle overlays, advisory price lines & theme colors smoothly without resetting zoom/pan
   useEffect(() => {
     const refs = chartRefs.current;
     if (!chartData) return;
 
     const palette = getChartPalette();
+
+    if (lastAppliedThemeNonceRef.current !== colorSchemeNonce) {
+      lastAppliedThemeNonceRef.current = colorSchemeNonce;
+      refs.chart?.applyOptions({
+        layout: {
+          background: { type: ColorType.Solid, color: "transparent" },
+          textColor: palette.ink,
+        },
+        grid: {
+          vertLines: { color: palette.gridLine },
+          horzLines: { color: palette.gridLine },
+        },
+        rightPriceScale: { borderColor: palette.scaleBorder },
+        timeScale: { borderColor: palette.scaleBorder },
+        crosshair: {
+          vertLine: {
+            color: palette.crosshairColor,
+            labelBackgroundColor: palette.crosshairLabelBg,
+          },
+          horzLine: {
+            color: palette.crosshairColor,
+            labelBackgroundColor: palette.crosshairLabelBg,
+          },
+        },
+      });
+      refs.candleSeries?.applyOptions({
+        upColor: palette.up,
+        downColor: palette.down,
+        wickUpColor: palette.up,
+        wickDownColor: palette.down,
+      });
+      refs.volumeSeries?.setData(
+        activeCandlesRef.current.map((candle) => ({
+          time: candle.time as UTCTimestamp,
+          value: candle.volume,
+          color: candle.close >= candle.open ? palette.volumeUp : palette.volumeDown,
+        })),
+      );
+      refs.ma20Series?.applyOptions({ color: palette.ma20Color });
+      refs.ma50Series?.applyOptions({ color: palette.ma50Color });
+      refs.ma200Series?.applyOptions({ color: palette.ma200Color });
+    }
 
     refs.ma20Series?.applyOptions({ visible: overlays.ma20 });
     refs.ma50Series?.applyOptions({ visible: overlays.ma50 });
@@ -633,6 +840,30 @@ export default function StockPriceChart({
     (fairValue != null && Number.isFinite(fairValue) && fairValue > 0) ||
     (hardStop != null && Number.isFinite(hardStop) && hardStop > 0);
   const intradayEmpty = status === "ready" && barInterval !== "1d" && !activeCandles.length;
+
+  const activeHudBar = useMemo(() => {
+    if (hoveredBar) return hoveredBar;
+    if (!activeCandles.length) return null;
+    const lastIdx = activeCandles.length - 1;
+    return {
+      candle: activeCandles[lastIdx],
+      prevClose: lastIdx > 0 ? activeCandles[lastIdx - 1].close : null,
+    };
+  }, [hoveredBar, activeCandles]);
+
+  const hudStats = useMemo(() => {
+    if (!activeHudBar) return null;
+    const { candle, prevClose } = activeHudBar;
+    const base = prevClose != null && prevClose > 0 ? prevClose : candle.open;
+    const changePct = base > 0 ? ((candle.close - base) / base) * 100 : 0;
+    return {
+      candle,
+      timeLabel: formatHudTimestamp(candle.time, barInterval !== "1d"),
+      changePct,
+      isUp: changePct >= 0,
+      isCandleUp: candle.close >= candle.open,
+    };
+  }, [activeHudBar, barInterval]);
 
   const toggleOverlay = (key: keyof OverlayVisibility) => {
     setOverlays((prev) => ({ ...prev, [key]: !prev[key] }));
@@ -714,8 +945,35 @@ export default function StockPriceChart({
 
       <div className="stock-price-chart-shell" aria-label={`${symbol} price chart`}>
         <div ref={hostRef} className="stock-price-chart-host" />
+        {status === "ready" && !intradayEmpty && hudStats && (
+          <div className="chart-ohlcv-hud" aria-label="Crosshair candle OHLCV readout">
+            <span className="chart-hud-time">{hudStats.timeLabel}</span>
+            <span className="chart-hud-item">
+              O <strong className={hudStats.isCandleUp ? "up" : "dn"}>{formatPrice(hudStats.candle.open)}</strong>
+            </span>
+            <span className="chart-hud-item">
+              H <strong className={hudStats.isCandleUp ? "up" : "dn"}>{formatPrice(hudStats.candle.high)}</strong>
+            </span>
+            <span className="chart-hud-item">
+              L <strong className={hudStats.isCandleUp ? "up" : "dn"}>{formatPrice(hudStats.candle.low)}</strong>
+            </span>
+            <span className="chart-hud-item">
+              C <strong className={hudStats.isCandleUp ? "up" : "dn"}>{formatPrice(hudStats.candle.close)}</strong>
+            </span>
+            <span className={`chart-hud-chg ${hudStats.isUp ? "up" : "dn"}`}>
+              {formatPct(hudStats.changePct)}
+            </span>
+            <span className="chart-hud-vol">
+              Vol <strong>{formatCompactVolume(hudStats.candle.volume)}</strong>
+            </span>
+          </div>
+        )}
         {overlays.events && (daysToEarnings != null || dealCount > 0) && status === "ready" && !intradayEmpty && (
-          <div className="stock-chart-events-chip" aria-label="Upcoming events and institutional deals">
+          <div
+            className="stock-chart-events-chip"
+            style={{ top: "auto", bottom: 34, left: 10 }}
+            aria-label="Upcoming events and institutional deals"
+          >
             {daysToEarnings != null && (
               <span>
                 Earnings: <strong>{daysToEarnings <= 0 ? "Today" : `${daysToEarnings}d`}</strong>

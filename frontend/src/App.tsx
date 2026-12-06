@@ -1,4 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useState } from "react";
+import { FiiDiiFlowChart, SectorAnalyticsChart } from "./components/AnalyticsCharts";
 import FlowField from "./components/FlowField";
 import StockDrawer from "./components/StockDrawer";
 import { FlowSnapshot, IndexKey, IndexMeta, InstitutionalSummary, StockFlow } from "./types";
@@ -22,6 +23,22 @@ const TIMEFRAMES = [
 ] as const;
 
 type TimeframeKey = (typeof TIMEFRAMES)[number]["key"];
+type ThemeMode = "dark" | "light";
+type FlowDirectionFilter = "ALL" | "INFLOW" | "OUTFLOW";
+type StockSortKey = "flow" | "change" | "turnover";
+
+const THEME_STORAGE_KEY = "current-theme";
+
+function getInitialTheme(): ThemeMode {
+  if (typeof window === "undefined") return "dark";
+  try {
+    const stored = window.localStorage.getItem(THEME_STORAGE_KEY);
+    if (stored === "light" || stored === "dark") return stored;
+  } catch {
+    // Ignore storage access errors
+  }
+  return window.matchMedia?.("(prefers-color-scheme: light)").matches ? "light" : "dark";
+}
 
 function symbolHue(sym: string): number {
   return [...sym].reduce((acc, ch) => acc * 31 + ch.charCodeAt(0), 7) % 360;
@@ -100,6 +117,27 @@ export default function App() {
   const [drawerOpen, setDrawerOpen] = useState<boolean>(false);
   const [isPaused, setIsPaused] = useState<boolean>(true);
   const [replayNonce, setReplayNonce] = useState<number>(0);
+
+  const [theme, setTheme] = useState<ThemeMode>(getInitialTheme);
+  const [stockQuery, setStockQuery] = useState<string>("");
+  const [directionFilter, setDirectionFilter] = useState<FlowDirectionFilter>("ALL");
+  const [stockSort, setStockSort] = useState<StockSortKey>("flow");
+
+  useLayoutEffect(() => {
+    document.documentElement.dataset.theme = theme;
+  }, [theme]);
+
+  const handleToggleTheme = useCallback(() => {
+    setTheme((prev) => {
+      const next: ThemeMode = prev === "dark" ? "light" : "dark";
+      try {
+        window.localStorage.setItem(THEME_STORAGE_KEY, next);
+      } catch {
+        // Ignore storage write errors
+      }
+      return next;
+    });
+  }, []);
 
   const fetchInstitutional = useCallback((forceRefresh = false) => {
     setLoadingInst(true);
@@ -250,12 +288,39 @@ export default function App() {
   const activeTimeframeLabel =
     TIMEFRAMES.find((t) => t.key === timeframe)?.label ?? "Today";
 
+  const sectorScopedStocks = useMemo(
+    () => (focusSector ? stocks.filter((s) => s.sector === focusSector) : stocks),
+    [stocks, focusSector]
+  );
+
   const visibleTileStocks = useMemo(() => {
-    const list = focusSector
-      ? stocks.filter((s) => s.sector === focusSector)
-      : [...stocks];
-    return list.sort((a, b) => b.est_flow_cr - a.est_flow_cr);
-  }, [stocks, focusSector]);
+    const query = stockQuery.trim().toLowerCase();
+    const filtered = sectorScopedStocks.filter((st) => {
+      if (directionFilter === "INFLOW" && st.est_flow_cr < 0) return false;
+      if (directionFilter === "OUTFLOW" && st.est_flow_cr >= 0) return false;
+      if (query) {
+        const matchesSymbol = st.symbol.toLowerCase().includes(query);
+        const matchesName = (st.name || "").toLowerCase().includes(query);
+        if (!matchesSymbol && !matchesName) return false;
+      }
+      return true;
+    });
+
+    return [...filtered].sort((a, b) => {
+      if (stockSort === "change") return b.change_pct - a.change_pct;
+      if (stockSort === "turnover") return b.traded_value_cr - a.traded_value_cr;
+      return b.est_flow_cr - a.est_flow_cr;
+    });
+  }, [sectorScopedStocks, stockQuery, directionFilter, stockSort]);
+
+  const handleResetStockFilters = useCallback(() => {
+    setStockQuery("");
+    setDirectionFilter("ALL");
+    setStockSort("flow");
+    if (focusSector && !stocks.some((s) => s.sector === focusSector)) {
+      setFocusSector(null);
+    }
+  }, [focusSector, stocks]);
 
   const topTurnoverProxy = useMemo(
     () => [...stocks].sort((a, b) => b.traded_value_cr - a.traded_value_cr).slice(0, 4),
@@ -391,11 +456,58 @@ export default function App() {
           <i />
           current
         </div>
-        <div className="status">
-          <b className={isMarketLive ? "is-live" : ""}>
-            {isMarketLive ? "Market live" : "Market closed"}
-          </b>{" "}
-          – last updated {updatedLabel}
+        <div className="rgt">
+          <div className="status">
+            <b className={isMarketLive ? "is-live" : ""}>
+              {isMarketLive ? "Market live" : "Market closed"}
+            </b>{" "}
+            – last updated {updatedLabel}
+          </div>
+          <button
+            type="button"
+            className="theme-toggle"
+            onClick={handleToggleTheme}
+            aria-label={theme === "dark" ? "Switch to light theme" : "Switch to dark theme"}
+            aria-pressed={theme === "light"}
+            title={theme === "dark" ? "Switch to light mode" : "Switch to dark mode"}
+          >
+            {theme === "dark" ? (
+              <>
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <circle cx="12" cy="12" r="4" />
+                  <path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M6.34 17.66l-1.41 1.41M19.07 4.93l-1.41 1.41" />
+                </svg>
+                <span>Light</span>
+              </>
+            ) : (
+              <>
+                <svg
+                  width="15"
+                  height="15"
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth="2"
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z" />
+                </svg>
+                <span>Dark</span>
+              </>
+            )}
+          </button>
         </div>
       </header>
 
@@ -539,6 +651,16 @@ export default function App() {
             onToggleSector={handleToggleSector}
             onToggleStock={handleToggleStock}
           />
+
+          <div className="analytics-grid">
+            <SectorAnalyticsChart
+              sectors={sortedSectors}
+              stocks={stocks}
+              focusSector={focusSector}
+              onToggleSector={handleToggleSector}
+            />
+            <FiiDiiFlowChart history={fiiDiiHistory} />
+          </div>
 
           <div className="grid">
             {/* Institutional FII / DII Card */}
@@ -852,58 +974,114 @@ export default function App() {
                   Strongest currents{focusSector ? ` · ${focusSector}` : ""}
                 </h2>
                 <span style={{ color: "var(--mute)", fontSize: 12.5 }}>
-                  {visibleTileStocks.length} stocks · click to inspect
+                  {visibleTileStocks.length === sectorScopedStocks.length
+                    ? `${visibleTileStocks.length} stocks · click to inspect`
+                    : `${visibleTileStocks.length} of ${sectorScopedStocks.length} stocks · click to inspect`}
                 </span>
               </div>
-              <div className="tiles">
-                {visibleTileStocks.map((st) => {
-                  const isPos = st.est_flow_cr >= 0;
-                  const hue = symbolHue(st.symbol);
-                  const monoLetters = st.symbol.replace(/[^A-Z]/g, "").slice(0, 2);
-                  const barPct = Math.min(100, (Math.abs(st.est_flow_cr) / maxStockAbs) * 100);
-                  return (
+              <div className="stocks-toolbar">
+                <input
+                  type="search"
+                  className="search-input"
+                  placeholder="Filter symbol or company…"
+                  aria-label="Filter symbol or company"
+                  value={stockQuery}
+                  onChange={(e) => setStockQuery(e.target.value)}
+                />
+                <div className="seg" role="group" aria-label="Filter by flow direction">
+                  {(
+                    [
+                      { key: "ALL", label: "All" },
+                      { key: "INFLOW", label: "Inflow" },
+                      { key: "OUTFLOW", label: "Outflow" },
+                    ] as const
+                  ).map((opt) => (
                     <button
-                      key={st.symbol}
+                      key={opt.key}
                       type="button"
-                      className={`tile ${selectedSymbol === st.symbol ? "sel" : ""}`}
-                      aria-label={st.symbol}
-                      onClick={() => handleTileClick(st.symbol)}
+                      aria-pressed={directionFilter === opt.key}
+                      onClick={() => setDirectionFilter(opt.key)}
                     >
-                      <span className="lg">
-                        <span
-                          className="logo"
-                          style={{
-                            background: `linear-gradient(135deg, hsl(${hue} 62% 46%), hsl(${(hue + 40) % 360} 66% 30%))`,
-                          }}
-                        >
-                          {monoLetters}
-                        </span>
-                        <span className="px">
-                          ₹{st.price.toLocaleString("en-IN")}
-                        </span>
-                      </span>
-                      <span>
-                        <span className="n">{st.symbol}</span>
-                        <small>{st.sector}</small>
-                        <b className={isPos ? "up" : "dn"}>
-                          {formatCr(st.est_flow_cr)}
-                        </b>
-                        <small className={st.change_pct >= 0 ? "up" : "dn"}>
-                          {formatPct(st.change_pct)} {activeTimeframeLabel.toLowerCase()}
-                        </small>
-                      </span>
-                      <span className="fl">
-                        <i
-                          style={{
-                            width: `${barPct}%`,
-                            background: isPos ? "var(--in)" : "var(--out)",
-                          }}
-                        />
-                      </span>
+                      {opt.label}
                     </button>
-                  );
-                })}
+                  ))}
+                </div>
+                <select
+                  className="ghost"
+                  value={stockSort}
+                  onChange={(e) => setStockSort(e.target.value as StockSortKey)}
+                  aria-label="Sort stocks"
+                >
+                  <option value="flow">Flow (₹ Cr)</option>
+                  <option value="change">Change %</option>
+                  <option value="turnover">Turnover</option>
+                </select>
               </div>
+              {visibleTileStocks.length === 0 ? (
+                <div className="empty-state" style={{ textAlign: "center", padding: "28px 16px" }}>
+                  <div style={{ marginBottom: 12 }}>
+                    No stocks match the current filters
+                    {focusSector ? ` in ${focusSector}` : ""}.
+                  </div>
+                  <button
+                    type="button"
+                    className="ghost"
+                    onClick={handleResetStockFilters}
+                  >
+                    Reset filters
+                  </button>
+                </div>
+              ) : (
+                <div className="tiles">
+                  {visibleTileStocks.map((st) => {
+                    const isPos = st.est_flow_cr >= 0;
+                    const hue = symbolHue(st.symbol);
+                    const monoLetters = st.symbol.replace(/[^A-Z]/g, "").slice(0, 2);
+                    const barPct = Math.min(100, (Math.abs(st.est_flow_cr) / maxStockAbs) * 100);
+                    return (
+                      <button
+                        key={st.symbol}
+                        type="button"
+                        className={`tile ${selectedSymbol === st.symbol ? "sel" : ""}`}
+                        aria-label={st.symbol}
+                        onClick={() => handleTileClick(st.symbol)}
+                      >
+                        <span className="lg">
+                          <span
+                            className="logo"
+                            style={{
+                              background: `linear-gradient(135deg, hsl(${hue} 62% 46%), hsl(${(hue + 40) % 360} 66% 30%))`,
+                            }}
+                          >
+                            {monoLetters}
+                          </span>
+                          <span className="px">
+                            ₹{st.price.toLocaleString("en-IN")}
+                          </span>
+                        </span>
+                        <span>
+                          <span className="n">{st.symbol}</span>
+                          <small>{st.sector}</small>
+                          <b className={isPos ? "up" : "dn"}>
+                            {formatCr(st.est_flow_cr)}
+                          </b>
+                          <small className={st.change_pct >= 0 ? "up" : "dn"}>
+                            {formatPct(st.change_pct)} {activeTimeframeLabel.toLowerCase()}
+                          </small>
+                        </span>
+                        <span className="fl">
+                          <i
+                            style={{
+                              width: `${barPct}%`,
+                              background: isPos ? "var(--in)" : "var(--out)",
+                            }}
+                          />
+                        </span>
+                      </button>
+                    );
+                  })}
+                </div>
+              )}
             </section>
           </div>
         </>
