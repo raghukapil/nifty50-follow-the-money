@@ -14,6 +14,14 @@
     "sectors_file": "banknifty_sectors.json"
   },
   {
+    "key": "NIFTY 500",
+    "label": "Nifty 500",
+    "nse_name": "NIFTY 500",
+    "yahoo_ticker": "^CRSLDX",
+    "sectors_file": "nifty500_sectors.json",
+    "broad": true
+  },
+  {
     "key": "NIFTY NEXT 50",
     "label": "Nifty Next 50",
     "nse_name": "NIFTY NEXT 50",

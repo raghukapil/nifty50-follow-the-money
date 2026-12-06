@@ -79,13 +79,18 @@ def _extract_prev_close_from_bars(result: Dict[str, Any], meta: Dict[str, Any]) 
 class YahooFinanceClient:
     """Fetches NSE index and stock quotes from Yahoo Finance when NSE direct polling is blocked."""
 
-    def __init__(self, concurrency: int = 15) -> None:
+    def __init__(self, concurrency: int = 20) -> None:
         self._client = httpx.AsyncClient(
             headers={
                 "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
                 "Accept": "application/json",
             },
             timeout=10.0,
+            limits=httpx.Limits(
+                max_connections=30,
+                max_keepalive_connections=20,
+                keepalive_expiry=30.0,
+            ),
             follow_redirects=True,
         )
         self._sem = asyncio.Semaphore(concurrency)

@@ -39,6 +39,13 @@ index_snapshots: Dict[str, Dict[str, Any]] = {
     cfg["key"]: dict(EMPTY_SNAPSHOT) for cfg in INDICES_CONFIG
 }
 available_indices_meta = [{"key": cfg["key"], "label": cfg["label"]} for cfg in INDICES_CONFIG]
+BROAD_ACTIVE_WINDOW_SEC = 300.0
+BROAD_STALE_SEC = 120.0
+nse_blocked_until: float = 0.0
+broad_active_until: Dict[str, float] = {}
+broad_full_fetched_at: Dict[str, float] = {}
+broad_is_partial: Dict[str, bool] = {}
+_broad_fetch_locks: Dict[str, asyncio.Lock] = {}
 RANGE_MAP = {"5d": "5d", "1m": "1mo", "3m": "3mo"}
 CHART_DAILY_SLICES: Dict[str, int] = {"1w": 7, "3m": 63, "6m": 126, "1y": 252}
 ALLOWED_CHART_INTERVALS = ("1m", "5m", "15m", "1h", "1d")
@@ -192,9 +199,10 @@ latest_institutional: Dict[str, Any] = {
 
 def combined_snapshot_payload() -> Dict[str, Any]:
     primary = index_snapshots.get("NIFTY 50", dict(EMPTY_SNAPSHOT))
+    avail = [{"key": cfg["key"], "label": cfg["label"]} for cfg in INDICES_CONFIG]
     return {
         **primary,
-        "available_indices": available_indices_meta,
+        "available_indices": avail,
         "indices": index_snapshots,
     }
 
@@ -218,15 +226,131 @@ async def broadcast(payload: Dict[str, Any]) -> None:
         clients.discard(ws)
 
 
+def _build_index_snapshot(
+    cfg: Dict[str, Any],
+    rows: List[Dict[str, Any]],
+    snap_source: str,
+    market_status: Optional[str] = None,
+    ts_ist: Optional[str] = None,
+) -> Dict[str, Any]:
+    key = cfg["key"]
+    status = market_status or ("LIVE" if is_market_hours() else "CLOSED")
+    snap = build_flow_snapshot(
+        rows,
+        market_status=status,
+        index_symbols=(cfg["nse_name"], key, cfg["yahoo_ticker"]),
+        index_label=key,
+        sector_map=cfg["sectors"],
+    )
+    snap["source"] = snap_source
+    if snap.get("index"):
+        snap["index"]["change_pct_source"] = (
+            "NSE reported pChange"
+            if snap_source == "NSE"
+            else "Calculated from provider price and previous close"
+        )
+    snap["updated_at_ist"] = ts_ist or datetime.now(IST).isoformat(timespec="seconds")
+    return snap
+
+
+def _collect_non_broad_nse_rows(
+    raw_by_index: Dict[str, List[Dict[str, Any]]],
+) -> Dict[str, Dict[str, Any]]:
+    """Index already-fetched non-broad NSE stock rows by uppercase symbol for reuse."""
+    by_sym: Dict[str, Dict[str, Any]] = {}
+    for cfg in INDICES_CONFIG:
+        if cfg.get("broad"):
+            continue
+        idx_rows = raw_by_index.get(cfg["key"]) or []
+        idx_syms = {cfg["nse_name"].upper(), cfg["key"].upper(), cfg["yahoo_ticker"].upper()}
+        for row in idx_rows:
+            sym = str(row.get("symbol", "")).upper().strip()
+            if sym and sym not in idx_syms and sym not in by_sym:
+                by_sym[sym] = row
+    return by_sym
+
+
+async def _fetch_indices_cycle() -> tuple[Dict[str, Any], Dict[str, str], Set[str]]:
+    global nse_blocked_until
+    raw_by_index: Dict[str, Any] = {}
+    source_by_index: Dict[str, str] = {}
+    partial_broad_keys: Set[str] = set()
+    now_mono = time.monotonic()
+
+    if now_mono >= nse_blocked_until:
+        results = await asyncio.gather(
+            *(nse.fetch_index(cfg["nse_name"]) for cfg in INDICES_CONFIG),
+            return_exceptions=True,
+        )
+        nse_errors = [result for result in results if isinstance(result, Exception)]
+        for cfg, rows in zip(INDICES_CONFIG, results):
+            if isinstance(rows, Exception) or not rows:
+                continue
+            raw_by_index[cfg["key"]] = rows
+            source_by_index[cfg["key"]] = "NSE"
+        if nse_errors and not raw_by_index:
+            status_codes = [
+                err.response.status_code
+                for err in nse_errors
+                if isinstance(err, httpx.HTTPStatusError) and err.response is not None
+            ]
+            cooldown = 600 if any(code in (401, 403) for code in status_codes) else 60
+            nse_blocked_until = now_mono + cooldown
+            print(f"[NSE Poller] all index requests failed ({nse_errors[0]}); retrying in {cooldown}s.")
+        elif nse_errors:
+            print(
+                f"[NSE Poller] {len(nse_errors)} index request(s) failed; "
+                "retaining successful NSE data and filling gaps from Yahoo Finance."
+            )
+
+    missing_cfgs = [cfg for cfg in INDICES_CONFIG if cfg["key"] not in raw_by_index]
+    if missing_cfgs:
+        try:
+            full_broad_keys: Set[str] = set()
+            yahoo_tickers: Dict[str, str] = {}
+            for cfg in missing_cfgs:
+                key = cfg["key"]
+                yahoo_tickers[cfg["yahoo_ticker"]] = cfg["nse_name"]
+                if cfg.get("broad"):
+                    is_active = now_mono < broad_active_until.get(key, 0.0)
+                    has_initial_quote = bool((index_snapshots.get(key) or {}).get("index"))
+                    if is_active or not has_initial_quote:
+                        full_broad_keys.add(key)
+                        for sym in cfg["sectors"].keys():
+                            yahoo_tickers[f"{sym}.NS"] = sym
+                else:
+                    for sym in cfg["sectors"].keys():
+                        yahoo_tickers[f"{sym}.NS"] = sym
+
+            quotes = await yahoo.fetch_quotes_map(yahoo_tickers)
+            nse_stock_rows = _collect_non_broad_nse_rows(raw_by_index)
+
+            for cfg in missing_cfgs:
+                key = cfg["key"]
+                rows = []
+                idx_quote = quotes.get(cfg["yahoo_ticker"])
+                if idx_quote:
+                    rows.append({**idx_quote, "symbol": cfg["nse_name"]})
+                for sym in cfg["sectors"].keys():
+                    st_quote = quotes.get(f"{sym}.NS")
+                    if st_quote:
+                        rows.append(st_quote)
+                    elif cfg.get("broad") and sym.upper() in nse_stock_rows:
+                        rows.append(nse_stock_rows[sym.upper()])
+                if rows:
+                    raw_by_index[key] = rows
+                    source_by_index[key] = "YAHOO_FINANCE"
+                    if cfg.get("broad") and key not in full_broad_keys:
+                        partial_broad_keys.add(key)
+        except Exception as exc:
+            print(f"[Yahoo Fallback] error: {exc}")
+
+    return raw_by_index, source_by_index, partial_broad_keys
+
+
 async def poll_nse_loop() -> None:
-    nse_blocked_until = 0.0
     error_backoff = 15
     closed_snapshot_fetched = False
-    unique_tickers: Dict[str, str] = {}
-    for cfg in INDICES_CONFIG:
-        unique_tickers[cfg["yahoo_ticker"]] = cfg["nse_name"]
-        for sym in cfg["sectors"].keys():
-            unique_tickers[f"{sym}.NS"] = sym
 
     while True:
         market_open = is_market_hours()
@@ -236,51 +360,7 @@ async def poll_nse_loop() -> None:
             await asyncio.sleep(60)
             continue
 
-        raw_by_index: Dict[str, Any] = {}
-        source_by_index: Dict[str, str] = {}
-        now_mono = time.monotonic()
-
-        if now_mono >= nse_blocked_until:
-            results = await asyncio.gather(
-                *(nse.fetch_index(cfg["nse_name"]) for cfg in INDICES_CONFIG),
-                return_exceptions=True,
-            )
-            nse_errors = [result for result in results if isinstance(result, Exception)]
-            for cfg, rows in zip(INDICES_CONFIG, results):
-                if isinstance(rows, Exception) or not rows:
-                    continue
-                raw_by_index[cfg["key"]] = rows
-                source_by_index[cfg["key"]] = "NSE"
-            if nse_errors and not raw_by_index:
-                status_codes = [
-                    err.response.status_code
-                    for err in nse_errors
-                    if isinstance(err, httpx.HTTPStatusError)
-                ]
-                cooldown = 600 if 403 in status_codes else 60
-                nse_blocked_until = now_mono + cooldown
-                print(f"[NSE Poller] all index requests failed ({nse_errors[0]}); retrying in {cooldown}s.")
-            elif nse_errors:
-                print(f"[NSE Poller] {len(nse_errors)} index request(s) failed; retaining successful NSE data and filling gaps from Yahoo Finance.")
-
-        missing_cfgs = [cfg for cfg in INDICES_CONFIG if cfg["key"] not in raw_by_index]
-        if missing_cfgs:
-            try:
-                quotes = await yahoo.fetch_quotes_map(unique_tickers)
-                for cfg in missing_cfgs:
-                    rows = []
-                    idx_quote = quotes.get(cfg["yahoo_ticker"])
-                    if idx_quote:
-                        rows.append({**idx_quote, "symbol": cfg["nse_name"]})
-                    for sym in cfg["sectors"].keys():
-                        st_quote = quotes.get(f"{sym}.NS")
-                        if st_quote:
-                            rows.append(st_quote)
-                    if rows:
-                        raw_by_index[cfg["key"]] = rows
-                        source_by_index[cfg["key"]] = "YAHOO_FINANCE"
-            except Exception as exc:
-                print(f"[Yahoo Fallback] error: {exc}")
+        raw_by_index, source_by_index, partial_broad_keys = await _fetch_indices_cycle()
 
         if raw_by_index:
             market_open = is_market_hours()
@@ -292,29 +372,27 @@ async def poll_nse_loop() -> None:
                 rows = raw_by_index.get(key)
                 if not rows:
                     continue
-                snap = build_flow_snapshot(
-                    rows,
-                    market_status=status,
-                    index_symbols=(cfg["nse_name"], key, cfg["yahoo_ticker"]),
-                    index_label=key,
-                    sector_map=cfg["sectors"],
-                )
                 snap_source = source_by_index.get(key, "UNKNOWN")
-                snap["source"] = snap_source
-                if snap.get("index"):
-                    snap["index"]["change_pct_source"] = (
-                        "NSE reported pChange"
-                        if snap_source == "NSE"
-                        else "Calculated from provider price and previous close"
-                    )
-                snap["updated_at_ist"] = ts_ist
-                index_snapshots[key] = snap
+                index_snapshots[key] = _build_index_snapshot(
+                    cfg,
+                    rows,
+                    snap_source,
+                    market_status=status,
+                    ts_ist=ts_ist,
+                )
+                if cfg.get("broad"):
+                    if key in partial_broad_keys:
+                        broad_is_partial[key] = True
+                        broad_full_fetched_at.pop(key, None)
+                    else:
+                        broad_is_partial[key] = False
+                        broad_full_fetched_at[key] = time.monotonic()
 
             for cfg in INDICES_CONFIG:
                 key = cfg["key"]
                 if key not in raw_by_index:
                     index_snapshots[key] = {
-                        **index_snapshots[key],
+                        **index_snapshots.get(key, dict(EMPTY_SNAPSHOT)),
                         "error": "No fresh quote received from NSE or Yahoo Finance.",
                     }
 
@@ -496,6 +574,78 @@ app = FastAPI(title="Nifty 50 Follow the Money API", lifespan=lifespan)
 cors_origins, cors_origin_regex = configure_cors(app)
 
 
+def _needs_broad_on_demand(norm: str, now_mono: float) -> bool:
+    snap = index_snapshots.get(norm) or {}
+    if not snap.get("stocks") or broad_is_partial.get(norm, False):
+        return True
+    last_full = broad_full_fetched_at.get(norm)
+    if last_full is not None:
+        return (now_mono - last_full) > BROAD_STALE_SEC
+    updated_at = snap.get("updated_at_ist")
+    if updated_at:
+        try:
+            dt = datetime.fromisoformat(str(updated_at))
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=IST)
+            return (datetime.now(IST) - dt).total_seconds() > BROAD_STALE_SEC
+        except ValueError:
+            return True
+    return False
+
+
+async def _fetch_broad_index_on_demand(cfg: Dict[str, Any]) -> None:
+    global nse_blocked_until
+    key = cfg["key"]
+    now_mono = time.monotonic()
+    rows: List[Dict[str, Any]] = []
+    snap_source = ""
+
+    if now_mono >= nse_blocked_until:
+        try:
+            rows = await nse.fetch_index(cfg["nse_name"]) or []
+            if rows:
+                snap_source = "NSE"
+        except Exception as exc:
+            status_code = (
+                exc.response.status_code
+                if isinstance(exc, httpx.HTTPStatusError) and exc.response is not None
+                else None
+            )
+            cooldown = 600 if status_code in (401, 403) else 60
+            nse_blocked_until = time.monotonic() + cooldown
+            print(f"[On-Demand Snapshot] NSE failed for {key}: {format_nse_error(exc)}")
+            rows = []
+
+    if not rows:
+        ticker_map: Dict[str, str] = {cfg["yahoo_ticker"]: cfg["nse_name"]}
+        for sym in cfg["sectors"].keys():
+            ticker_map[f"{sym}.NS"] = sym
+        try:
+            quotes = await yahoo.fetch_quotes_map(ticker_map)
+            idx_quote = quotes.get(cfg["yahoo_ticker"])
+            if idx_quote:
+                rows.append({**idx_quote, "symbol": cfg["nse_name"]})
+            for sym in cfg["sectors"].keys():
+                st_quote = quotes.get(f"{sym}.NS")
+                if st_quote:
+                    rows.append(st_quote)
+            if rows:
+                snap_source = "YAHOO_FINANCE"
+        except Exception as exc:
+            print(f"[On-Demand Snapshot] Yahoo fallback error for {key}: {exc}")
+
+    if rows:
+        index_snapshots[key] = _build_index_snapshot(cfg, rows, snap_source)
+        broad_is_partial[key] = False
+        broad_full_fetched_at[key] = time.monotonic()
+    else:
+        existing = index_snapshots.get(key, dict(EMPTY_SNAPSHOT))
+        index_snapshots[key] = {
+            **existing,
+            "error": "No fresh quote received from NSE or Yahoo Finance.",
+        }
+
+
 @app.get("/api/snapshot")
 async def get_snapshot(index: str = "ALL", range: str = "today") -> Dict[str, Any]:
     norm = index.strip().upper().replace("_", " ")
@@ -504,8 +654,12 @@ async def get_snapshot(index: str = "ALL", range: str = "today") -> Dict[str, An
     r_key = range.strip().lower()
 
     if r_key in RANGE_MAP:
-        target_key = norm if norm in index_snapshots else "NIFTY 50"
-        cfg = next((c for c in INDICES_CONFIG if c["key"] == target_key), INDICES_CONFIG[0])
+        cfg = next((c for c in INDICES_CONFIG if c["key"] == norm), None)
+        target_key = cfg["key"] if cfg else "NIFTY 50"
+        if cfg is None:
+            cfg = INDICES_CONFIG[0]
+        if cfg.get("broad"):
+            broad_active_until[target_key] = time.monotonic() + BROAD_ACTIVE_WINDOW_SEC
         cache_key = (target_key, r_key)
         cached = range_cache.get(cache_key)
         if cached and (time.monotonic() - cached[0]) < 300:
@@ -546,6 +700,17 @@ async def get_snapshot(index: str = "ALL", range: str = "today") -> Dict[str, An
             "range": r_key,
             "error": f"Unable to fetch {r_key} historical data.",
         }
+
+    cfg = next((c for c in INDICES_CONFIG if c["key"] == norm), None)
+    if cfg and cfg.get("broad"):
+        now_mono = time.monotonic()
+        if _needs_broad_on_demand(norm, now_mono):
+            lock = _broad_fetch_locks.setdefault(norm, asyncio.Lock())
+            async with lock:
+                if _needs_broad_on_demand(norm, time.monotonic()):
+                    await _fetch_broad_index_on_demand(cfg)
+        broad_active_until[norm] = time.monotonic() + BROAD_ACTIVE_WINDOW_SEC
+        return index_snapshots.get(norm, dict(EMPTY_SNAPSHOT))
 
     if norm in index_snapshots:
         return index_snapshots[norm]
