@@ -6,6 +6,7 @@ import asyncio
 import csv
 import importlib.util
 import io
+import os
 import time
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional
@@ -14,6 +15,7 @@ import httpx
 
 IST = timezone(timedelta(hours=5, minutes=30))
 NSE_HOME = "https://www.nseindia.com"
+NSE_WARMUP_URL = "https://www.nseindia.com/market-data/live-equity-market"
 NSE_INDEX_URL = "https://www.nseindia.com/api/equity-stockIndices?index={index}"
 NSE_NIFTY50_URL = "https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%2050"
 NSE_BANKNIFTY_URL = "https://www.nseindia.com/api/equity-stockIndices?index=NIFTY%20BANK"
@@ -55,28 +57,69 @@ def _to_float(val: Any) -> Optional[float]:
     except ValueError:
         return None
 
+def format_nse_error(exc: Exception) -> str:
+    """Return a concise user-facing NSE error message without raw httpx docs links."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        status = exc.response.status_code if exc.response is not None else None
+        if status in (401, 403):
+            return (
+                f"NSE blocked automated requests from this server IP (HTTP {status}). "
+                "Showing saved/cached history; use '+ Log / Update Day' or configure NSE_PROXY_URL."
+            )
+        return f"NSE returned HTTP {status or 'error'}. Showing saved/cached data until the next refresh."
+    if isinstance(exc, httpx.TimeoutException):
+        return "NSE request timed out. Showing saved/cached data until the next refresh."
+    if isinstance(exc, httpx.RequestError):
+        return f"Unable to reach NSE ({type(exc).__name__}). Showing saved/cached data until the next refresh."
+    detail = str(exc).strip() or type(exc).__name__
+    return f"NSE refresh failed ({detail})."
+
+
 BASE_HEADERS = {
-    "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+    ),
     "Accept-Language": "en-US,en;q=0.9",
+    "Accept-Encoding": "gzip, deflate, br",
+    "Cache-Control": "no-cache",
+    "Pragma": "no-cache",
+    "Sec-Ch-Ua": '"Google Chrome";v="131", "Chromium";v="131", "Not_A Brand";v="24"',
+    "Sec-Ch-Ua-Mobile": "?0",
+    "Sec-Ch-Ua-Platform": '"Windows"',
 }
 HOME_HEADERS = {
-    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+    "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/avif,image/webp,image/apng,*/*;q=0.8",
+    "Sec-Fetch-Dest": "document",
+    "Sec-Fetch-Mode": "navigate",
+    "Sec-Fetch-Site": "none",
+    "Sec-Fetch-User": "?1",
+    "Upgrade-Insecure-Requests": "1",
 }
 API_HEADERS = {
     "Accept": "application/json, text/plain, */*",
-    "Referer": "https://www.nseindia.com/market-data/live-equity-market",
+    "Origin": NSE_HOME,
+    "Referer": NSE_WARMUP_URL,
+    "Sec-Fetch-Dest": "empty",
+    "Sec-Fetch-Mode": "cors",
+    "Sec-Fetch-Site": "same-origin",
 }
 
 
 class NSEClient:
     def __init__(self) -> None:
         has_h2 = importlib.util.find_spec("h2") is not None
-        self._client = httpx.AsyncClient(
-            headers=BASE_HEADERS,
-            timeout=15.0,
-            follow_redirects=True,
-            http2=has_h2,
-        )
+        proxy_url = os.getenv("NSE_PROXY_URL", "").strip() or None
+        client_kwargs: Dict[str, Any] = {
+            "headers": BASE_HEADERS,
+            "timeout": 15.0,
+            "follow_redirects": True,
+            "http2": has_h2,
+        }
+        if proxy_url:
+            client_kwargs["proxy"] = proxy_url
+        self._proxy_url = proxy_url
+        self._client = httpx.AsyncClient(**client_kwargs)
         self._cookie_ts: float = 0.0
         self._cookie_lock = asyncio.Lock()
 
@@ -85,6 +128,13 @@ class NSEClient:
             if not force and (time.time() - self._cookie_ts) < 600:
                 return
             resp = await self._client.get(NSE_HOME, headers=HOME_HEADERS)
+            if resp.status_code in (401, 403):
+                warmup_headers = {
+                    **HOME_HEADERS,
+                    "Referer": f"{NSE_HOME}/",
+                    "Sec-Fetch-Site": "same-origin",
+                }
+                resp = await self._client.get(NSE_WARMUP_URL, headers=warmup_headers)
             resp.raise_for_status()
             self._cookie_ts = time.time()
 
