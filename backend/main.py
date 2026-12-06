@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from flow_engine import INDICES_CONFIG, SECTOR_MAP, build_flow_snapshot
-from nse_client import NSEClient
+from nse_client import NSEClient, format_nse_error
 from stock_advisor import build_stock_analysis
 from technicals import (
     compute_moving_averages,
@@ -176,6 +176,8 @@ def _record_nse_fii_dii(fii_dii_rows: List[Dict[str, Any]]) -> List[Dict[str, An
         return _load_fii_dii_history()
 
 
+INSTITUTIONAL_BLOCK_COOLDOWN_SEC = 600
+institutional_blocked_until: float = 0.0
 _initial_hist = _load_fii_dii_history()
 latest_institutional: Dict[str, Any] = {
     "fii_dii_cash": [],
@@ -333,22 +335,54 @@ async def poll_nse_loop() -> None:
             error_backoff = min(error_backoff * 2, 120)
 
 
-async def refresh_institutional_data() -> Dict[str, Any]:
-    global latest_institutional
+def _is_nse_blocked_error(exc: Exception) -> bool:
+    return (
+        isinstance(exc, httpx.HTTPStatusError)
+        and exc.response is not None
+        and exc.response.status_code in (401, 403)
+    )
+
+
+async def refresh_institutional_data(force: bool = False) -> Dict[str, Any]:
+    global latest_institutional, institutional_blocked_until
+    now_mono = time.monotonic()
+    if not force and now_mono < institutional_blocked_until:
+        hist = _load_fii_dii_history()
+        latest_institutional = {
+            **latest_institutional,
+            "history": hist,
+            "totals": _build_fii_dii_totals(hist),
+        }
+        return latest_institutional
+
     nifty_set = set(SECTOR_MAP.keys())
     fii_dii = []
     deals = {"bulk_deals": [], "block_deals": []}
-    errors = []
+    errors: List[str] = []
+    blocked = False
 
     try:
         fii_dii = await nse.fetch_fii_dii_cash()
     except Exception as exc:
-        errors.append(f"FII/DII: {exc}")
+        blocked = _is_nse_blocked_error(exc)
+        errors.append(format_nse_error(exc))
 
-    try:
-        deals = await nse.fetch_large_deals(nifty_set)
-    except Exception as exc:
-        errors.append(f"Large deals: {exc}")
+    if not blocked:
+        try:
+            deals = await nse.fetch_large_deals(nifty_set)
+        except Exception as exc:
+            if _is_nse_blocked_error(exc):
+                blocked = True
+            err_msg = format_nse_error(exc)
+            if err_msg not in errors:
+                errors.append(err_msg)
+
+    if blocked:
+        institutional_blocked_until = time.monotonic() + INSTITUTIONAL_BLOCK_COOLDOWN_SEC
+    elif not errors:
+        institutional_blocked_until = 0.0
+
+    deduped_error = "; ".join(dict.fromkeys(errors)) if errors else None
 
     if fii_dii or deals["bulk_deals"] or deals["block_deals"]:
         hist = _record_nse_fii_dii(fii_dii) if fii_dii else _load_fii_dii_history()
@@ -359,7 +393,7 @@ async def refresh_institutional_data() -> Dict[str, Any]:
             "bulk_deals": deals["bulk_deals"],
             "block_deals": deals["block_deals"],
             "updated_at_ist": datetime.now(IST).isoformat(timespec="seconds"),
-            "error": "; ".join(errors) if errors else None,
+            "error": deduped_error,
         }
     elif errors:
         hist = _load_fii_dii_history()
@@ -367,9 +401,17 @@ async def refresh_institutional_data() -> Dict[str, Any]:
             **latest_institutional,
             "history": hist,
             "totals": _build_fii_dii_totals(hist),
-            "error": "; ".join(errors),
+            "error": deduped_error,
         }
-        print(f"[Institutional Poller] transient error: {'; '.join(errors)}")
+        print(f"[Institutional Poller] transient error: {deduped_error}")
+    else:
+        hist = _load_fii_dii_history()
+        latest_institutional = {
+            **latest_institutional,
+            "history": hist,
+            "totals": _build_fii_dii_totals(hist),
+            "error": None,
+        }
     return latest_institutional
 
 
@@ -778,7 +820,7 @@ async def get_stock_analysis(symbol: str) -> Dict[str, Any]:
 @app.get("/api/institutional/summary")
 async def get_institutional_summary(refresh: bool = False) -> Dict[str, Any]:
     if refresh:
-        return await refresh_institutional_data()
+        return await refresh_institutional_data(force=True)
     hist = _load_fii_dii_history()
     return {
         **latest_institutional,

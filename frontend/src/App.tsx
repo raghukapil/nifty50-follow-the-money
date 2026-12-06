@@ -791,8 +791,24 @@ export default function App() {
                 </div>
               )}
               {institutional?.error && (
-                <div role="status" style={{ color: "var(--mute)", fontSize: 12.5, marginTop: 8 }}>
-                  NSE update issue: {institutional.error}
+                <div className="inst-notice" role="status">
+                  <span className="inst-notice-text">
+                    {institutional.error.includes("403") &&
+                    (/https?:\/\//i.test(institutional.error) ||
+                      /Client error|HTTPStatusError/i.test(institutional.error) ||
+                      institutional.error.length < 30)
+                      ? "NSE live feed blocked automated requests from this server IP (HTTP 403). Showing cached history — log or update daily FII/DII totals manually."
+                      : institutional.error}
+                  </span>
+                  {!showLogForm && (
+                    <button
+                      type="button"
+                      className="inst-notice-btn"
+                      onClick={() => setShowLogForm(true)}
+                    >
+                      Log / Update Day
+                    </button>
+                  )}
                 </div>
               )}
 
