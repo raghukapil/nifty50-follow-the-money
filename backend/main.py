@@ -18,11 +18,13 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from flow_engine import INDICES_CONFIG, SECTOR_MAP, build_flow_snapshot
-from nse_client import NSEClient, format_nse_error
+from nse_client import NSEClient, dedupe_deals, format_nse_error, normalize_deal_record
 from stock_advisor import build_stock_analysis
+from swing_engine import trades_for_symbol
 from technicals import (
     compute_moving_averages,
     compute_resistance_zones,
+    compute_smc_snapshot,
     compute_support_zones,
     compute_technical_summary,
     normalize_daily_candles,
@@ -47,16 +49,20 @@ broad_full_fetched_at: Dict[str, float] = {}
 broad_is_partial: Dict[str, bool] = {}
 _broad_fetch_locks: Dict[str, asyncio.Lock] = {}
 RANGE_MAP = {"5d": "5d", "1m": "1mo", "3m": "3mo"}
-CHART_DAILY_SLICES: Dict[str, int] = {"1w": 7, "3m": 63, "6m": 126, "1y": 252}
+CHART_DAILY_SLICES: Dict[str, int] = {"1w": 7, "3m": 63, "6m": 126, "1y": 252, "5y": 1260}
 ALLOWED_CHART_INTERVALS = ("1m", "5m", "15m", "1h", "1d")
 range_cache: Dict[tuple[str, str], tuple[float, Dict[str, Any]]] = {}
 daily_chart_cache: Dict[str, tuple[float, List[Dict[str, Any]]]] = {}
 intraday_chart_cache: Dict[tuple[str, str, str], tuple[float, List[Dict[str, Any]]]] = {}
 fundamentals_cache: Dict[str, tuple[float, Optional[Dict[str, Any]]]] = {}
 nse_stock_info_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
+nse_deals_cache: Dict[str, tuple[float, Dict[str, Any]]] = {}
 participant_oi_cache: Optional[tuple[float, Optional[Dict[str, Any]]]] = None
 FII_DII_HISTORY_PATH = Path(
     os.getenv("FII_DII_HISTORY_PATH", str(Path(__file__).parent / "fii_dii_history.json"))
+).expanduser()
+DEALS_HISTORY_PATH = Path(
+    os.getenv("DEALS_HISTORY_PATH", str(Path(__file__).parent / "deals_history.json"))
 ).expanduser()
 FII_DII_WRITE_TOKEN = os.getenv("FII_DII_WRITE_TOKEN", "")
 
@@ -106,6 +112,49 @@ def _save_fii_dii_history(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     temp_path.write_text(json.dumps(ordered, indent=2), encoding="utf-8")
     temp_path.replace(FII_DII_HISTORY_PATH)
     return ordered
+
+
+def _load_deals_history() -> List[Dict[str, Any]]:
+    if not DEALS_HISTORY_PATH.exists():
+        return []
+    try:
+        rows = json.loads(DEALS_HISTORY_PATH.read_text(encoding="utf-8"))
+        if isinstance(rows, list):
+            return dedupe_deals(rows)
+    except Exception:
+        pass
+    return []
+
+
+def _save_deals_history(rows: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    cutoff = (datetime.now(IST) - timedelta(days=180)).strftime("%Y-%m-%d")
+    filtered = [
+        r for r in dedupe_deals(rows)
+        if not r.get("date") or str(r.get("date")) >= cutoff
+    ][:1500]
+    DEALS_HISTORY_PATH.parent.mkdir(parents=True, exist_ok=True)
+    temp_path = DEALS_HISTORY_PATH.with_suffix(DEALS_HISTORY_PATH.suffix + ".tmp")
+    temp_path.write_text(json.dumps(filtered, indent=2), encoding="utf-8")
+    temp_path.replace(DEALS_HISTORY_PATH)
+    return filtered
+
+
+def _merge_deals_into_history(
+    bulk_deals: List[Dict[str, Any]],
+    block_deals: List[Dict[str, Any]],
+) -> List[Dict[str, Any]]:
+    incoming: List[Dict[str, Any]] = []
+    for kind, items in (("BULK", bulk_deals), ("BLOCK", block_deals)):
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            norm = normalize_deal_record(item, kind=kind, source=str(item.get("source") or "NSE_LIVE"))
+            if norm and norm.get("date"):
+                incoming.append(norm)
+    if not incoming:
+        return _load_deals_history()
+    existing = _load_deals_history()
+    return _save_deals_history(existing + incoming)
 
 
 def _authorize_fii_dii_write(authorization: str | None) -> None:
@@ -433,7 +482,7 @@ async def refresh_institutional_data(force: bool = False) -> Dict[str, Any]:
         }
         return latest_institutional
 
-    nifty_set = set(SECTOR_MAP.keys())
+    tracked_symbols = {stock for cfg in INDICES_CONFIG for stock in cfg["sectors"]}
     fii_dii = []
     deals = {"bulk_deals": [], "block_deals": []}
     errors: List[str] = []
@@ -447,7 +496,7 @@ async def refresh_institutional_data(force: bool = False) -> Dict[str, Any]:
 
     if not blocked:
         try:
-            deals = await nse.fetch_large_deals(nifty_set)
+            deals = await nse.fetch_large_deals(tracked_symbols)
         except Exception as exc:
             if _is_nse_blocked_error(exc):
                 blocked = True
@@ -464,6 +513,11 @@ async def refresh_institutional_data(force: bool = False) -> Dict[str, Any]:
 
     if fii_dii or deals["bulk_deals"] or deals["block_deals"]:
         hist = _record_nse_fii_dii(fii_dii) if fii_dii else _load_fii_dii_history()
+        if deals["bulk_deals"] or deals["block_deals"]:
+            try:
+                _merge_deals_into_history(deals["bulk_deals"], deals["block_deals"])
+            except Exception:
+                pass
         latest_institutional = {
             "fii_dii_cash": fii_dii,
             "history": hist,
@@ -750,9 +804,9 @@ async def _get_cached_daily_and_nifty(
     if include_intraday:
         tasks["intraday"] = yahoo.fetch_intraday_chart(symbol)
     if daily_fresh is None:
-        tasks["daily"] = yahoo.fetch_daily_chart(symbol, yahoo_range="2y")
+        tasks["daily"] = yahoo.fetch_daily_chart(symbol, yahoo_range="5y")
     if nifty_fresh is None:
-        tasks["nifty"] = yahoo.fetch_index_daily_chart("^NSEI", yahoo_range="2y")
+        tasks["nifty"] = yahoo.fetch_index_daily_chart("^NSEI", yahoo_range="5y")
 
     results: Dict[str, Any] = {}
     if tasks:
@@ -781,8 +835,8 @@ def _resolve_intraday_yahoo_range(req_range: str, req_interval: str) -> tuple[st
         if req_range == "1w":
             return "7d", "1w"
         return "1mo", "1m"
-    # 1h supports up to 1y cleanly
-    hourly_map = {"1w": "7d", "3m": "3mo", "6m": "6mo", "1y": "1y"}
+    # 1h supports up to 2y cleanly
+    hourly_map = {"1w": "7d", "3m": "3mo", "6m": "6mo", "1y": "1y", "5y": "2y"}
     return hourly_map[req_range], req_range
 
 
@@ -876,6 +930,12 @@ async def get_stock_chart(
         current_price=live_price,
     )
 
+    smc = compute_smc_snapshot(
+        candles if candles else display_daily,
+        ordered_daily,
+        intraday_candles=latest_day_intraday,
+    )
+
     return {
         "symbol": normalized,
         "interval": norm_interval,
@@ -888,7 +948,95 @@ async def get_stock_chart(
         "support_zones": support_zones,
         "resistance_zones": resistance_zones,
         "technical_summary": technical_summary,
+        "smc": smc,
     }
+
+
+async def _get_cached_symbol_deals(symbol: str, force: bool = False) -> Dict[str, Any]:
+    """Fetch and merge live, persisted, and NSE historical Bulk/Block + PIT Insider/SAST deals."""
+    sym = symbol.strip().upper()
+    now_mono = time.monotonic()
+    cached = nse_deals_cache.get(sym)
+    if not force and cached and (now_mono - cached[0]) < 1800:
+        return cached[1]
+
+    saved = [d for d in _load_deals_history() if str(d.get("symbol", "")).upper() == sym]
+    saved_bulk = [d for d in saved if str(d.get("kind", "")).upper() == "BULK"]
+    saved_block = [d for d in saved if str(d.get("kind", "")).upper() == "BLOCK"]
+
+    live_bulk = [
+        norm
+        for d in (latest_institutional.get("bulk_deals") or [])
+        if str(d.get("symbol", "")).upper() == sym
+        for norm in [normalize_deal_record(d, kind="BULK", symbol=sym, source="NSE_LIVE")]
+        if norm
+    ]
+    live_block = [
+        norm
+        for d in (latest_institutional.get("block_deals") or [])
+        if str(d.get("symbol", "")).upper() == sym
+        for norm in [normalize_deal_record(d, kind="BLOCK", symbol=sym, source="NSE_LIVE")]
+        if norm
+    ]
+
+    hist_res, corp_res = await asyncio.gather(
+        nse.fetch_historical_deals(sym, days=180),
+        nse.fetch_insider_and_sast(sym),
+        return_exceptions=True,
+    )
+
+    hist_deals = hist_res if isinstance(hist_res, dict) else {"bulk_deals": [], "block_deals": []}
+    corp_deals = corp_res if isinstance(corp_res, dict) else {"insider_deals": [], "sast_deals": []}
+
+    hist_bulk = hist_deals.get("bulk_deals") or []
+    hist_block = hist_deals.get("block_deals") or []
+    if hist_bulk or hist_block:
+        try:
+            _merge_deals_into_history(hist_bulk, hist_block)
+        except Exception:
+            pass
+
+    payload = {
+        "symbol": sym,
+        "bulk_deals": dedupe_deals([*live_bulk, *hist_bulk, *saved_bulk]),
+        "block_deals": dedupe_deals([*live_block, *hist_block, *saved_block]),
+        "insider_deals": dedupe_deals(corp_deals.get("insider_deals") or []),
+        "sast_deals": dedupe_deals(corp_deals.get("sast_deals") or []),
+        "updated_at_ist": datetime.now(IST).isoformat(timespec="seconds"),
+    }
+    nse_deals_cache[sym] = (time.monotonic(), payload)
+    return payload
+
+
+@app.get("/api/stocks/{symbol}/deals")
+async def get_stock_deals(symbol: str, refresh: bool = False) -> Dict[str, Any]:
+    normalized = symbol.strip().upper()
+    known_symbols = {stock for cfg in INDICES_CONFIG for stock in cfg["sectors"]}
+    if normalized not in known_symbols:
+        raise HTTPException(status_code=404, detail="Stock is not part of a supported index.")
+    return await _get_cached_symbol_deals(normalized, force=refresh)
+
+
+@app.get("/api/stocks/{symbol}/swing")
+async def get_stock_swing(
+    symbol: str,
+    strat: Optional[str] = None,
+    exit: Optional[str] = None,
+) -> Dict[str, Any]:
+    normalized = symbol.strip().upper()
+    known_symbols = {stock for cfg in INDICES_CONFIG for stock in cfg["sectors"]}
+    if normalized not in known_symbols:
+        raise HTTPException(status_code=404, detail="Stock is not part of a supported index.")
+    _, daily_raw, nifty_raw = await _get_cached_daily_and_nifty(normalized, include_intraday=False)
+    if not daily_raw:
+        raise HTTPException(status_code=502, detail="Daily price history is unavailable for swing analysis.")
+    return trades_for_symbol(
+        symbol=normalized,
+        daily_candles=daily_raw,
+        nifty_candles=nifty_raw,
+        strat=strat or None,
+        exit_mode=exit or None,
+    )
 
 
 @app.get("/api/stocks/{symbol}/analysis")
@@ -914,11 +1062,12 @@ async def get_stock_analysis(symbol: str) -> Dict[str, Any]:
     async def _noop(val: Any) -> Any:
         return val
 
-    chart_res, fund_res, nse_res, poi_res = await asyncio.gather(
+    chart_res, fund_res, nse_res, poi_res, deals_res = await asyncio.gather(
         _get_cached_daily_and_nifty(normalized, include_intraday=True),
         _noop(fund_fresh) if has_fund_cache else yahoo.fetch_stock_fundamentals(normalized),
         _noop(nse_fresh) if has_nse_cache else nse.fetch_stock_trade_and_corp_info(normalized),
         _noop(poi_fresh) if has_poi_cache else nse.fetch_latest_participant_oi_summary(),
+        _get_cached_symbol_deals(normalized),
         return_exceptions=True,
     )
 
@@ -968,6 +1117,29 @@ async def get_stock_analysis(symbol: str) -> Dict[str, Any]:
         current_price=live_price,
     )
 
+    symbol_deals = {} if isinstance(deals_res, Exception) or not isinstance(deals_res, dict) else deals_res
+
+    sector_name = str(stock_snap.get("sector") or "")
+    peers: List[Dict[str, Any]] = []
+    if sector_name:
+        seen_peers: set[str] = {normalized}
+        for idx_key in ["NIFTY 50", *[cfg["key"] for cfg in INDICES_CONFIG if cfg["key"] != "NIFTY 50"]]:
+            idx_snap = index_snapshots.get(idx_key) or {}
+            for row in idx_snap.get("stocks") or []:
+                p_sym = str(row.get("symbol") or "").upper()
+                if p_sym and p_sym not in seen_peers and str(row.get("sector") or "") == sector_name:
+                    seen_peers.add(p_sym)
+                    peers.append({
+                        "symbol": p_sym,
+                        "name": row.get("name") or p_sym,
+                        "price": row.get("price"),
+                        "change_pct": row.get("change_pct"),
+                        "est_flow_cr": row.get("est_flow_cr"),
+                        "direction": row.get("direction"),
+                    })
+        peers.sort(key=lambda x: abs(float(x.get("est_flow_cr") or 0.0)), reverse=True)
+        peers = peers[:8]
+
     return build_stock_analysis(
         symbol=normalized,
         stock_snapshot=stock_snap,
@@ -979,6 +1151,8 @@ async def get_stock_analysis(symbol: str) -> Dict[str, Any]:
         sector_snapshot=sector_snap,
         institutional_summary=latest_institutional,
         participant_oi_summary=poi_summary,
+        symbol_deals=symbol_deals,
+        peers=peers,
     )
 
 

@@ -5,6 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
+from nse_client import dedupe_deals, normalize_deal_record
+
 IST = timezone(timedelta(hours=5, minutes=30))
 
 BANK_FINANCIAL_SECTORS = {
@@ -106,6 +108,8 @@ def _compute_technical_score(
     stock_bulk_deals: List[Dict[str, Any]],
     stock_block_deals: List[Dict[str, Any]],
     delivery_pct: Optional[float],
+    stock_insider_deals: Optional[List[Dict[str, Any]]] = None,
+    stock_sast_deals: Optional[List[Dict[str, Any]]] = None,
 ) -> int:
     price = float(stock.get("price") or 0.0)
     ma_align = tech.get("ma_alignment") or "MIXED"
@@ -215,8 +219,9 @@ def _compute_technical_score(
         elif fii_fut_long_pct < 30.0:
             flow_pts -= 1.5
 
-    has_buy_deal = any("BUY" in str(d.get("buySell", "")).upper() for d in stock_bulk_deals + stock_block_deals)
-    has_sell_deal = any("SELL" in str(d.get("buySell", "")).upper() for d in stock_bulk_deals + stock_block_deals)
+    all_deals = stock_bulk_deals + stock_block_deals + (stock_insider_deals or []) + (stock_sast_deals or [])
+    has_buy_deal = any("BUY" in str(d.get("side") or d.get("buySell") or "").upper() for d in all_deals)
+    has_sell_deal = any("SELL" in str(d.get("side") or d.get("buySell") or "").upper() for d in all_deals)
     if has_buy_deal and not has_sell_deal:
         flow_pts += 1.5
     elif has_sell_deal and not has_buy_deal:
@@ -310,6 +315,8 @@ def build_stock_analysis(
     sector_snapshot: Optional[Dict[str, Any]] = None,
     institutional_summary: Optional[Dict[str, Any]] = None,
     participant_oi_summary: Optional[Dict[str, Any]] = None,
+    symbol_deals: Optional[Dict[str, Any]] = None,
+    peers: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     """Assemble full Goldman-grade StockAnalysisData payload matching shared API contract."""
     sym = symbol.strip().upper()
@@ -365,7 +372,24 @@ def build_stock_analysis(
     dii_pct = nse.get("dii_pct") if nse.get("dii_pct") is not None else fund.get("dii_pct")
     inst_pct = fund.get("institution_pct")
     delivery_pct = nse.get("delivery_pct")
+    delivery_qty = nse.get("delivery_qty")
+    traded_qty = nse.get("traded_qty")
     gov_alerts = nse.get("governance_alerts") or []
+    corporate_announcements = nse.get("corporate_announcements") or []
+    shareholding_history = nse.get("shareholding_history") or []
+    if not shareholding_history and any(x is not None for x in (promoter_pct, fii_pct, dii_pct)):
+        latest_sh: Dict[str, Any] = {"period": "Latest"}
+        if promoter_pct is not None:
+            latest_sh["promoter_pct"] = round(float(promoter_pct), 2)
+        if fii_pct is not None:
+            latest_sh["fii_pct"] = round(float(fii_pct), 2)
+        if dii_pct is not None:
+            latest_sh["dii_pct"] = round(float(dii_pct), 2)
+        if pledge_pct is not None:
+            latest_sh["pledge_pct"] = round(float(pledge_pct), 2)
+        shareholding_history = [latest_sh]
+    quarterly_results = nse.get("quarterly_results") or []
+    annual_financials = fund.get("annual_financials") or []
 
     # Fair Value & Valuation Football Field
     fair_value = fund.get("target_mean_price")
@@ -610,8 +634,52 @@ def build_stock_analysis(
     fii_net_tot = inst_totals.get("fii_net")
     dii_net_tot = inst_totals.get("dii_net")
 
-    bulk_deals = [d for d in (inst.get("bulk_deals") or []) if str(d.get("symbol", "")).upper() == sym]
-    block_deals = [d for d in (inst.get("block_deals") or []) if str(d.get("symbol", "")).upper() == sym]
+    inst_bulk = [
+        norm
+        for d in (inst.get("bulk_deals") or [])
+        if str(d.get("symbol", "")).upper() == sym
+        for norm in [normalize_deal_record(d, kind="BULK", symbol=sym, source=str(d.get("source") or "NSE_LIVE"))]
+        if norm
+    ]
+    inst_block = [
+        norm
+        for d in (inst.get("block_deals") or [])
+        if str(d.get("symbol", "")).upper() == sym
+        for norm in [normalize_deal_record(d, kind="BLOCK", symbol=sym, source=str(d.get("source") or "NSE_LIVE"))]
+        if norm
+    ]
+    sd = symbol_deals or {}
+    bulk_deals = dedupe_deals([*inst_bulk, *(sd.get("bulk_deals") or [])])
+    block_deals = dedupe_deals([*inst_block, *(sd.get("block_deals") or [])])
+    insider_deals = dedupe_deals(sd.get("insider_deals") or [])
+    sast_deals = dedupe_deals(sd.get("sast_deals") or [])
+
+    all_symbol_deals = bulk_deals + block_deals + insider_deals + sast_deals
+    net_buy_cr = round(sum(float(d.get("value_cr") or 0.0) for d in all_symbol_deals if str(d.get("side") or "").upper() == "BUY"), 2)
+    net_sell_cr = round(sum(float(d.get("value_cr") or 0.0) for d in all_symbol_deals if str(d.get("side") or "").upper() == "SELL"), 2)
+    net_value_cr = round(net_buy_cr - net_sell_cr, 2)
+    insider_buy_qty = sum(int(d.get("quantity") or 0) for d in insider_deals + sast_deals if str(d.get("side") or "").upper() == "BUY")
+    insider_sell_qty = sum(int(d.get("quantity") or 0) for d in insider_deals + sast_deals if str(d.get("side") or "").upper() == "SELL")
+    promoter_activity = (
+        "NET_ACCUMULATION"
+        if insider_buy_qty > insider_sell_qty
+        else "NET_DISPOSAL"
+        if insider_sell_qty > insider_buy_qty
+        else "NONE"
+    )
+    dates = [str(d.get("date") or "") for d in all_symbol_deals if d.get("date")]
+    deals_summary = {
+        "total_count": len(all_symbol_deals),
+        "bulk_count": len(bulk_deals),
+        "block_count": len(block_deals),
+        "insider_count": len(insider_deals),
+        "sast_count": len(sast_deals),
+        "net_buy_cr": net_buy_cr,
+        "net_sell_cr": net_sell_cr,
+        "net_value_cr": net_value_cr,
+        "latest_deal_date": max(dates) if dates else None,
+        "promoter_activity": promoter_activity,
+    }
 
     flow_technical_rows = [
         _row(
@@ -670,6 +738,15 @@ def build_stock_analysis(
             "INVEST" if (sector_flow or 0) > 0 and (fii_fut_long_pct or 50) >= 45 else ("SELL" if (sector_flow or 0) < 0 and (fii_fut_long_pct or 50) < 30 else "HOLD"),
             "LIVE",
             note=f"90d Cash Net: FII ₹{fii_net_tot or 0:+,.0f}Cr / DII ₹{dii_net_tot or 0:+,.0f}Cr" if inst_totals else None,
+        ),
+        _row(
+            "deals_activity",
+            "Bulk/Block & Insider Deals",
+            f"{deals_summary['total_count']} deal(s) · Net ₹{net_value_cr:+.1f}Cr" if deals_summary["total_count"] > 0 else "0 recent deals",
+            "Net Buy / Promoter Accumulation",
+            "INVEST" if (net_value_cr > 0 or promoter_activity == "NET_ACCUMULATION") else ("SELL" if (net_value_cr < 0 or promoter_activity == "NET_DISPOSAL") else "NEUTRAL"),
+            "FILING" if (insider_deals or sast_deals) else "FETCH",
+            note=f"Bulk {len(bulk_deals)} · Block {len(block_deals)} · PIT {len(insider_deals)} · SAST {len(sast_deals)}",
         ),
     ]
 
@@ -756,6 +833,8 @@ def build_stock_analysis(
         stock_bulk_deals=bulk_deals,
         stock_block_deals=block_deals,
         delivery_pct=delivery_pct,
+        stock_insider_deals=insider_deals,
+        stock_sast_deals=sast_deals,
     )
     lt_tech_score = _compute_lt_tech_score(
         stock=stock_snapshot,
@@ -1014,6 +1093,8 @@ def build_stock_analysis(
     levels = {
         "rvol": rvol,
         "delivery_pct": delivery_pct,
+        "delivery_qty": delivery_qty,
+        "traded_qty": traded_qty,
         "delivery_20d_pct": None,
         "atr14": atr14,
         "atr_pct": atr_pct,
@@ -1031,6 +1112,68 @@ def build_stock_analysis(
         "range_pos_52w_pct": range_pos,
     }
 
+    # Build deterministic SWOT & Pillar score breakdown for visual overview
+    strengths: List[str] = []
+    weaknesses: List[str] = []
+    opportunities: List[str] = []
+    threats: List[str] = []
+
+    if roe is not None and roe >= 15.0:
+        strengths.append(f"Healthy return on equity ({roe:.1f}% ROE).")
+    if not is_bank and roce is not None and roce >= 16.0:
+        strengths.append(f"Strong capital efficiency ({roce:.1f}% ROCE).")
+    if opm is not None and opm >= 16.0:
+        strengths.append(f"Solid operating profitability ({opm:.1f}% OPM).")
+    if not is_bank and cfo_to_pat_3y is not None and cfo_to_pat_3y >= 0.85:
+        strengths.append(f"High cash conversion ({cfo_to_pat_3y:.2f}x 3Y CFO/PAT).")
+    if ma_align == "BULLISH_STACK":
+        strengths.append("Price, 20-DMA, 50-DMA & 200-DMA aligned in bullish stack.")
+    if rs_60 is not None and rs_60 > 5.0:
+        strengths.append(f"Outperforming Nifty 50 by +{rs_60:.1f}pp over 60 sessions.")
+
+    if rev_growth is not None and rev_growth < 0:
+        weaknesses.append(f"Recent revenue contraction ({rev_growth:+.1f}% YoY).")
+    if opm_delta_bps is not None and opm_delta_bps < -150:
+        weaknesses.append(f"Margin compression ({opm_delta_bps:+.0f} bps vs 3Y baseline).")
+    if not is_bank and net_debt_ebitda is not None and net_debt_ebitda > 2.5:
+        weaknesses.append(f"Elevated leverage ({net_debt_ebitda:.2f}x Net Debt/EBITDA).")
+    if ma_align == "BEARISH_STACK":
+        weaknesses.append("Downtrend structure (price trading below 50 & 200 DMA).")
+    if dd_52w is not None and dd_52w < -25.0:
+        weaknesses.append(f"Trading {abs(dd_52w):.1f}% below 52-week high.")
+
+    if upside_pct is not None and upside_pct >= 12.0:
+        opportunities.append(f"Implied {upside_pct:+.1f}% upside toward base fair value ({_fmt_inr(fair_value)}).")
+    if fwd_eps_growth is not None and fwd_eps_growth >= 15.0:
+        opportunities.append(f"Strong forward earnings growth outlook ({fwd_eps_growth:+.1f}%).")
+    if deals_summary["promoter_activity"] == "NET_ACCUMULATION":
+        opportunities.append("Recent insider / promoter buying activity detected in NSE filings.")
+    if sector_flow is not None and sector_flow > 0:
+        opportunities.append(f"Supportive sector money inflow ({sector} +₹{sector_flow:.1f} Cr).")
+
+    if trailing_pe is not None and sector_pe and trailing_pe > sector_pe * 1.35:
+        threats.append(f"Valuation premium ({trailing_pe:.1f}x P/E vs sector {sector_pe:.1f}x).")
+    if pledge_pct is not None and pledge_pct > 10.0:
+        threats.append(f"Promoter pledge overhang ({pledge_pct:.1f}%).")
+    if red_flag_count > 0:
+        threats.append(f"{red_flag_count} active governance/regulatory flag(s) in filings.")
+    if beta is not None and beta > 1.3:
+        threats.append(f"Above-market volatility (Beta {beta:.2f}).")
+    if days_to_earn is not None and 0 <= days_to_earn <= 10:
+        threats.append(f"Upcoming earnings event in {days_to_earn} day(s) ({next_earn_date}).")
+
+    def _pillar_avg(rows: List[Dict[str, Any]]) -> Optional[int]:
+        vals = [SIGNAL_SCORE[r["signal"]] for r in rows if r.get("signal") in SIGNAL_SCORE]
+        return round(sum(vals) / len(vals)) if vals else None
+
+    score_pillars = [
+        {"key": "valuation", "label": "Valuation", "score": _pillar_avg(valuation_rows)},
+        {"key": "growth_quality", "label": "Growth & Quality", "score": _pillar_avg(growth_quality_rows)},
+        {"key": "balance_sheet", "label": "Balance Sheet", "score": _pillar_avg(balance_sheet_rows)},
+        {"key": "flow_technicals", "label": "Flow & Technicals", "score": tech_score},
+        {"key": "governance", "label": "Governance", "score": _pillar_avg(risk_rows)},
+    ]
+
     return {
         "symbol": sym,
         "sector": sector,
@@ -1045,6 +1188,7 @@ def build_stock_analysis(
             "technical": tech_score,
             "fundamental_coverage_pct": fund_cov,
         },
+        "score_pillars": score_pillars,
         "valuation_summary": {
             "fair_value": fair_value,
             "bear_value": bear_value,
@@ -1068,5 +1212,19 @@ def build_stock_analysis(
         "red_flag_count": red_flag_count,
         "bulk_deals": bulk_deals,
         "block_deals": block_deals,
+        "insider_deals": insider_deals,
+        "sast_deals": sast_deals,
+        "deals_summary": deals_summary,
+        "quarterly_results": quarterly_results,
+        "annual_financials": annual_financials,
+        "shareholding_history": shareholding_history,
+        "corporate_announcements": corporate_announcements,
+        "peers": peers or [],
+        "swot": {
+            "strengths": strengths or ["Steady large-cap constituent with active liquidity."],
+            "weaknesses": weaknesses or ["No major fundamental or trend weakness flagged."],
+            "opportunities": opportunities or ["Watch support zones and volume confirmation."],
+            "threats": threats or ["Normal market and sector beta risks apply."],
+        },
         "updated_at_ist": datetime.now(IST).isoformat(timespec="seconds"),
     }

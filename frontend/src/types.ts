@@ -157,6 +157,40 @@ export interface TechnicalSummary {
   risk_reward: number | null;
 }
 
+export interface SmcZone {
+  dir: number;
+  time: number;
+  lo: number;
+  hi: number;
+  tested?: boolean;
+  status?: string;
+  dist_pct: number;
+}
+
+export interface SmcStructureEvent {
+  time: number;
+  type: "BOS" | "CHoCH" | string;
+  dir: "bull" | "bear" | string;
+  level: number;
+}
+
+export interface SmcSnapshot {
+  order_blocks: SmcZone[];
+  fvgs: SmcZone[];
+  structure_events: SmcStructureEvent[];
+  last_structure: SmcStructureEvent | null;
+  liquidity: {
+    pdh: number | null;
+    pdl: number | null;
+    or_hi: number | null;
+    or_lo: number | null;
+    swept: string[];
+  };
+  vwap_series: MovingAveragePoint[];
+  vwap_latest: number | null;
+  buyers_pct: number | null;
+}
+
 export interface StockChartData {
   symbol: string;
   interval: string;
@@ -178,6 +212,7 @@ export interface StockChartData {
   support_zones: SupportZone[];
   resistance_zones?: ResistanceZone[];
   technical_summary?: TechnicalSummary | null;
+  smc?: SmcSnapshot | null;
 }
 
 export type AdvisorVerdict =
@@ -207,6 +242,157 @@ export interface AveragingGate {
   detail: string;
 }
 
+export interface DealRecord {
+  kind: "BULK" | "BLOCK" | "INSIDER" | "SAST" | string;
+  symbol: string;
+  date: string;
+  client: string;
+  clientName?: string;
+  role?: string;
+  side: "BUY" | "SELL" | "PLEDGE" | "OTHER" | string;
+  buySell?: string;
+  quantity?: number | null;
+  price?: number | null;
+  value_cr?: number | null;
+  pct_equity?: number | null;
+  pre_holding_pct?: number | null;
+  post_holding_pct?: number | null;
+  intim_date?: string | null;
+  sec_type?: string | null;
+  filing_url?: string | null;
+  source?: string;
+  [key: string]: unknown;
+}
+
+export interface QuarterlyResult {
+  date: string;
+  label: string;
+  kind?: string;
+  income_cr: number | null;
+  pbt_cr: number | null;
+  profit_cr: number | null;
+  eps: number | null;
+}
+
+export interface AnnualFinancial {
+  year: string;
+  date: string;
+  revenue_cr: number | null;
+  net_income_cr: number | null;
+  op_income_cr: number | null;
+  fcf_cr: number | null;
+}
+
+export interface ShareholdingQuarter {
+  period: string;
+  promoter_pct?: number;
+  pledge_pct?: number;
+  fii_pct?: number;
+  dii_pct?: number;
+  public_pct?: number;
+}
+
+export interface CorporateAnnouncement {
+  date: string;
+  subject: string;
+  detail?: string;
+  category: string;
+  attachment?: string;
+}
+
+export interface PeerStock {
+  symbol: string;
+  name: string;
+  price: number | null;
+  change_pct: number | null;
+  est_flow_cr: number | null;
+  direction?: string | null;
+}
+
+export interface ScorePillar {
+  key: string;
+  label: string;
+  score: number | null;
+}
+
+export interface SwotSummary {
+  strengths: string[];
+  weaknesses: string[];
+  opportunities: string[];
+  threats: string[];
+}
+
+export interface DealsSummary {
+  total_count: number;
+  bulk_count: number;
+  block_count: number;
+  insider_count: number;
+  sast_count: number;
+  net_buy_cr: number;
+  net_sell_cr: number;
+  net_value_cr: number;
+  latest_deal_date: string | null;
+  promoter_activity: "NET_ACCUMULATION" | "NET_DISPOSAL" | "NONE" | string;
+}
+
+export interface SwingSetupState {
+  state: "FORMING" | "SIGNAL" | "OPEN" | "NONE";
+  close: number;
+  atr_pct: number | null;
+  rs63: number | null;
+  from_high: number | null;
+  trend: boolean;
+  tight: boolean;
+  near_high: boolean;
+  mkt_up: boolean;
+  trigger?: number;
+  stop?: number;
+  target?: number;
+  p_in?: number;
+  risk_pct?: number;
+  dist_pct?: number;
+  vol_need?: number | null;
+}
+
+export interface SwingTrade {
+  side: number;
+  t_in: number;
+  p_in: number;
+  stop: number;
+  target: number | null;
+  t_out?: number;
+  p_out?: number;
+  R?: number;
+  pct?: number;
+  days?: number;
+  status: "CLOSED" | "OPEN" | "SIGNAL";
+  mkt_up: boolean;
+  rs63: number | null;
+}
+
+export interface SwingTradesData {
+  sym: string;
+  tf: string;
+  strat: string;
+  exit: string;
+  exit_name: string;
+  candidate: boolean;
+  cost_pct: number;
+  state: SwingSetupState | null;
+  trades: SwingTrade[];
+  days_held: number[];
+  summary: {
+    n: number;
+    win: number | null;
+    avgR: number | null;
+    totR: number;
+    pct: number;
+  };
+  strategies: string[];
+  exits: Record<string, string>;
+  note?: string;
+}
+
 export interface StockAnalysisData {
   symbol: string;
   sector: string;
@@ -221,6 +407,7 @@ export interface StockAnalysisData {
     technical: number;
     fundamental_coverage_pct: number;
   };
+  score_pillars?: ScorePillar[];
   valuation_summary: {
     fair_value: number | null;
     bear_value: number | null;
@@ -257,6 +444,8 @@ export interface StockAnalysisData {
   levels: {
     rvol: number | null;
     delivery_pct: number | null;
+    delivery_qty?: number | null;
+    traded_qty?: number | null;
     delivery_20d_pct: number | null;
     atr14: number | null;
     atr_pct: number | null;
@@ -283,5 +472,14 @@ export interface StockAnalysisData {
   red_flag_count: number;
   bulk_deals: Array<Record<string, unknown>>;
   block_deals: Array<Record<string, unknown>>;
+  insider_deals?: DealRecord[];
+  sast_deals?: DealRecord[];
+  deals_summary?: DealsSummary;
+  quarterly_results?: QuarterlyResult[];
+  annual_financials?: AnnualFinancial[];
+  shareholding_history?: ShareholdingQuarter[];
+  corporate_announcements?: CorporateAnnouncement[];
+  peers?: PeerStock[];
+  swot?: SwotSummary;
   updated_at_ist: string | null;
 }
