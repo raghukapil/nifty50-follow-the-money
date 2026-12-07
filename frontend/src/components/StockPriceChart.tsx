@@ -12,11 +12,16 @@ import {
   type Time,
   type UTCTimestamp,
 } from "lightweight-charts";
-import type { ChartCandle, MovingAveragePoint, StockChartData } from "../types";
+import type { ChartCandle, MovingAveragePoint, StockChartData, SwingTradesData } from "../types";
 import { formatPct, formatPrice } from "../utils/format";
 import { SupportZonesPrimitive, type SupportZoneTheme } from "./supportZonesPrimitive";
+import {
+  SwingTradesPrimitive,
+  type ResolvedSwingTradeBox,
+  type SwingTradesTheme,
+} from "./swingTradesPrimitive";
 
-export type ChartTimeframe = "1y" | "6m" | "3m" | "1w";
+export type ChartTimeframe = "5y" | "1y" | "6m" | "3m" | "1w";
 export type ChartBarInterval = "1m" | "5m" | "15m" | "1h" | "1d";
 
 interface OverlayVisibility {
@@ -27,6 +32,9 @@ interface OverlayVisibility {
   resistance: boolean;
   levels: boolean;
   events: boolean;
+  smcZones: boolean;
+  liquidity: boolean;
+  vwap: boolean;
 }
 
 interface StockPriceChartProps {
@@ -40,8 +48,15 @@ interface StockPriceChartProps {
   hardStop?: number | null;
   bulkDeals?: Array<Record<string, unknown>>;
   blockDeals?: Array<Record<string, unknown>>;
+  insiderDeals?: Array<Record<string, unknown>>;
+  sastDeals?: Array<Record<string, unknown>>;
   nextEarningsDate?: string | null;
   daysToEarnings?: number | null;
+  swingEnabled?: boolean;
+  onToggleSwing?: () => void;
+  swingData?: SwingTradesData | null;
+  hoveredTradeTs?: number | null;
+  focusTradeRequest?: { tIn: number; nonce: number } | null;
 }
 
 interface ChartRefs {
@@ -49,12 +64,16 @@ interface ChartRefs {
   ma20Series: ISeriesApi<"Line"> | null;
   ma50Series: ISeriesApi<"Line"> | null;
   ma200Series: ISeriesApi<"Line"> | null;
+  vwapSeries: ISeriesApi<"Line"> | null;
   candleSeries: ISeriesApi<"Candlestick"> | null;
   volumeSeries: ISeriesApi<"Histogram"> | null;
   supportPrimitive: SupportZonesPrimitive | null;
   resistancePrimitive: SupportZonesPrimitive | null;
+  smcPrimitive: SupportZonesPrimitive | null;
+  swingPrimitive: SwingTradesPrimitive | null;
   intradayMaLines: IPriceLine[];
   levelLines: IPriceLine[];
+  swingLines: IPriceLine[];
 }
 
 const API_BASE = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/+$/, "");
@@ -103,9 +122,11 @@ function parseDealDateIso(deal: Record<string, unknown>): string | null {
   return IST_DATE_FMT.format(parsed);
 }
 
-function dealSide(deal: Record<string, unknown>): "BUY" | "SELL" {
-  const raw = String(deal.buySell ?? deal.buy_sell ?? deal.transactionType ?? deal.side ?? "").toUpperCase();
-  return raw.includes("SELL") ? "SELL" : "BUY";
+function dealSide(deal: Record<string, unknown>): "BUY" | "SELL" | "PLEDGE" {
+  const raw = String(deal.side ?? deal.buySell ?? deal.buy_sell ?? deal.transactionType ?? "").toUpperCase();
+  if (raw.includes("SELL") || raw.includes("DISPOS")) return "SELL";
+  if (raw.includes("PLEDGE") || raw.includes("ENCUMB")) return "PLEDGE";
+  return "BUY";
 }
 
 function candleDateIso(unixSeconds: number): string {
@@ -276,6 +297,30 @@ function getChartPalette() {
         badgeAlign: "right",
       };
 
+  const swingTheme: SwingTradesTheme = isLight
+    ? {
+        rewardFill: "rgba(34, 160, 90, 0.15)",
+        rewardFillHot: "rgba(34, 160, 90, 0.30)",
+        riskFill: "rgba(220, 63, 84, 0.15)",
+        riskFillHot: "rgba(220, 63, 84, 0.30)",
+        entryStroke: "#475569",
+        winColor: "#16a34a",
+        lossColor: "#dc2626",
+        liveColor: "#2563eb",
+        tagText: "#ffffff",
+      }
+    : {
+        rewardFill: "rgba(56, 240, 200, 0.14)",
+        rewardFillHot: "rgba(56, 240, 200, 0.28)",
+        riskFill: "rgba(255, 107, 129, 0.15)",
+        riskFillHot: "rgba(255, 107, 129, 0.30)",
+        entryStroke: "#94a3b8",
+        winColor: "#22c55e",
+        lossColor: "#f43f5e",
+        liveColor: "#3b82f6",
+        tagText: "#ffffff",
+      };
+
   return {
     panel,
     ink,
@@ -294,6 +339,7 @@ function getChartPalette() {
     ma200Color,
     supportTheme,
     resistanceTheme,
+    swingTheme,
   };
 }
 
@@ -308,8 +354,15 @@ export default function StockPriceChart({
   hardStop,
   bulkDeals = [],
   blockDeals = [],
+  insiderDeals = [],
+  sastDeals = [],
   nextEarningsDate,
   daysToEarnings,
+  swingEnabled = false,
+  onToggleSwing,
+  swingData = null,
+  hoveredTradeTs = null,
+  focusTradeRequest = null,
 }: StockPriceChartProps) {
   const hostRef = useRef<HTMLDivElement | null>(null);
   const chartRefs = useRef<ChartRefs>({
@@ -317,12 +370,16 @@ export default function StockPriceChart({
     ma20Series: null,
     ma50Series: null,
     ma200Series: null,
+    vwapSeries: null,
     candleSeries: null,
     volumeSeries: null,
     supportPrimitive: null,
     resistancePrimitive: null,
+    smcPrimitive: null,
+    swingPrimitive: null,
     intradayMaLines: [],
     levelLines: [],
+    swingLines: [],
   });
   const lastAppliedThemeNonceRef = useRef<number>(0);
 
@@ -342,6 +399,9 @@ export default function StockPriceChart({
     resistance: true,
     levels: true,
     events: true,
+    smcZones: false,
+    liquidity: true,
+    vwap: true,
   });
 
   useEffect(() => {
@@ -439,6 +499,8 @@ export default function StockPriceChart({
     const allDeals = [
       ...blockDeals.map((d) => ({ kind: "BLK", deal: d })),
       ...bulkDeals.map((d) => ({ kind: "BULK", deal: d })),
+      ...insiderDeals.map((d) => ({ kind: "INS", deal: d })),
+      ...sastDeals.map((d) => ({ kind: "SAST", deal: d })),
     ];
 
     for (const item of allDeals) {
@@ -447,17 +509,112 @@ export default function StockPriceChart({
       const t = dateToTime.get(iso);
       if (!t) continue;
       const side = dealSide(item.deal);
+      const isPledge = side === "PLEDGE";
       markers.push({
         time: t,
         position: side === "BUY" ? "belowBar" : "aboveBar",
-        color: side === "BUY" ? palette.up : palette.down,
-        shape: side === "BUY" ? "arrowUp" : "arrowDown",
-        text: `${item.kind} ${side === "BUY" ? "B" : "S"}`,
+        color: isPledge ? palette.hi : side === "BUY" ? palette.up : palette.down,
+        shape: isPledge ? "square" : side === "BUY" ? "arrowUp" : "arrowDown",
+        text: `${item.kind} ${isPledge ? "PLG" : side === "BUY" ? "B" : "S"}`,
       });
     }
     markers.sort((a, b) => Number(a.time) - Number(b.time));
     return markers;
-  }, [activeCandles, barInterval, bulkDeals, blockDeals, colorSchemeNonce]);
+  }, [activeCandles, barInterval, bulkDeals, blockDeals, insiderDeals, sastDeals, colorSchemeNonce]);
+
+  const { swingBoxes, swingMarkers } = useMemo<{
+    swingBoxes: ResolvedSwingTradeBox[];
+    swingMarkers: SeriesMarker<Time>[];
+  }>(() => {
+    if (!swingEnabled || barInterval !== "1d" || !swingData?.trades?.length || !activeCandles.length) {
+      return { swingBoxes: [], swingMarkers: [] };
+    }
+    const palette = getChartPalette();
+    const dateToTime = new Map<string, number>();
+    for (const c of activeCandles) {
+      dateToTime.set(candleDateIso(c.time), c.time);
+    }
+
+    const boxes: ResolvedSwingTradeBox[] = [];
+    const markers: SeriesMarker<Time>[] = [];
+
+    for (const t of swingData.trades) {
+      const tInMapped = dateToTime.get(candleDateIso(t.t_in)) ?? (t.status === "SIGNAL" ? activeCandles[activeCandles.length - 1].time : null);
+      if (tInMapped == null) continue;
+      const tOutMapped = t.t_out != null ? (dateToTime.get(candleDateIso(t.t_out)) ?? null) : null;
+      if (t.status === "CLOSED" && tOutMapped == null) continue;
+
+      boxes.push({
+        trade: t,
+        tIn: tInMapped,
+        tOut: tOutMapped,
+        isHot: hoveredTradeTs != null && hoveredTradeTs === t.t_in,
+      });
+
+      markers.push({
+        time: tInMapped as UTCTimestamp,
+        position: "belowBar",
+        color: palette.swingTheme.liveColor,
+        shape: "arrowUp",
+        text: t.status === "SIGNAL" ? "SIG" : "BUY",
+      });
+
+      if (t.status === "CLOSED" && tOutMapped != null) {
+        const rVal = t.R ?? 0;
+        markers.push({
+          time: tOutMapped as UTCTimestamp,
+          position: "aboveBar",
+          color: rVal > 0 ? palette.swingTheme.winColor : palette.swingTheme.lossColor,
+          shape: "circle",
+          text: `${rVal > 0 ? "+" : ""}${rVal}R`,
+        });
+      }
+    }
+
+    markers.sort((a, b) => Number(a.time) - Number(b.time));
+    return { swingBoxes: boxes, swingMarkers: markers };
+  }, [swingEnabled, barInterval, swingData, activeCandles, hoveredTradeTs, colorSchemeNonce]);
+
+  const smcFormattedZones = useMemo(() => {
+    const smc = chartData?.smc;
+    if (!smc) return [];
+    const obZones = (smc.order_blocks || []).map((z) => ({
+      label: `${z.dir > 0 ? "Bull OB" : "Bear OB"}`,
+      low: z.lo,
+      high: z.hi,
+      strength: z.tested ? 2 : 1,
+    }));
+    const fvgZones = (smc.fvgs || []).map((z) => ({
+      label: `${z.dir > 0 ? "Bull FVG" : "Bear FVG"}`,
+      low: z.lo,
+      high: z.hi,
+      strength: 1,
+    }));
+    return [...obZones, ...fvgZones];
+  }, [chartData?.smc]);
+
+  const smcStructureMarkers = useMemo<SeriesMarker<Time>[]>(() => {
+    if (!overlays.smcZones || !chartData?.smc?.structure_events?.length || !activeCandles.length) return [];
+    const palette = getChartPalette();
+    const candleSet = new Set(activeCandles.map((c) => c.time));
+    return chartData.smc.structure_events
+      .filter((ev) => candleSet.has(ev.time))
+      .map((ev) => ({
+        time: ev.time as UTCTimestamp,
+        position: ev.dir === "bull" ? "belowBar" : "aboveBar",
+        color: ev.type === "CHoCH" ? palette.hi : ev.dir === "bull" ? palette.up : palette.down,
+        shape: ev.dir === "bull" ? "arrowUp" : "arrowDown",
+        text: ev.type,
+      }));
+  }, [overlays.smcZones, chartData?.smc?.structure_events, activeCandles, colorSchemeNonce]);
+
+  const combinedMarkers = useMemo<SeriesMarker<Time>[]>(() => {
+    const out: SeriesMarker<Time>[] = [];
+    if (overlays.events) out.push(...dealMarkers);
+    if (overlays.smcZones) out.push(...smcStructureMarkers);
+    if (swingEnabled) out.push(...swingMarkers);
+    return out.sort((a, b) => Number(a.time) - Number(b.time));
+  }, [overlays.events, dealMarkers, overlays.smcZones, smcStructureMarkers, swingEnabled, swingMarkers]);
 
   useEffect(() => {
     setHoveredBar(null);
@@ -468,12 +625,16 @@ export default function StockPriceChart({
         ma20Series: null,
         ma50Series: null,
         ma200Series: null,
+        vwapSeries: null,
         candleSeries: null,
         volumeSeries: null,
         supportPrimitive: null,
         resistancePrimitive: null,
+        smcPrimitive: null,
+        swingPrimitive: null,
         intradayMaLines: [],
         levelLines: [],
+        swingLines: [],
       };
       return;
     }
@@ -559,10 +720,46 @@ export default function StockPriceChart({
     );
     candleSeries.attachPrimitive(resistancePrimitive);
 
+    const smcTheme: SupportZoneTheme = {
+      fillColor: "rgba(124, 92, 230, 0.11)",
+      fillEdgeColor: "rgba(124, 92, 230, 0.03)",
+      borderColor: "rgba(124, 92, 230, 0.48)",
+      badgeBackground: "rgba(30, 27, 75, 0.80)",
+      textColor: "#a78bfa",
+      sheenColor: "rgba(255, 255, 255, 0.16)",
+      shadowColor: "rgba(0, 0, 0, 0.28)",
+      badgeAlign: "right",
+    };
+    const smcPrimitive = new SupportZonesPrimitive(
+      overlays.smcZones ? smcFormattedZones : [],
+      smcTheme,
+    );
+    candleSeries.attachPrimitive(smcPrimitive);
+
+    const swingPrimitive = new SwingTradesPrimitive(
+      swingEnabled ? swingBoxes : [],
+      palette.swingTheme,
+    );
+    candleSeries.attachPrimitive(swingPrimitive);
+
     let ma20Series: ISeriesApi<"Line"> | null = null;
     let ma50Series: ISeriesApi<"Line"> | null = null;
     let ma200Series: ISeriesApi<"Line"> | null = null;
+    let vwapSeries: ISeriesApi<"Line"> | null = null;
     const intradayMaLines: IPriceLine[] = [];
+
+    if (isIntraday && chartData.smc?.vwap_series?.length) {
+      vwapSeries = chart.addLineSeries({
+        color: "#06b6d4",
+        lineWidth: 2,
+        lineStyle: LineStyle.Dashed,
+        priceLineVisible: false,
+        lastValueVisible: true,
+        title: "VWAP",
+        visible: overlays.vwap,
+      });
+      vwapSeries.setData(sanitizeMaPoints(chartData.smc.vwap_series, activeCandles[0].time));
+    }
 
     if (!isIntraday) {
       const startTime = activeCandles[0].time;
@@ -648,19 +845,88 @@ export default function StockPriceChart({
       }
     }
 
-    candleSeries.setMarkers(overlays.events ? dealMarkers : []);
+    if (overlays.liquidity && chartData.smc?.liquidity) {
+      const lq = chartData.smc.liquidity;
+      const lqSpecs: Array<{ val: number | null; title: string; color: string }> = [
+        { val: lq.pdh, title: "PDH", color: "#ea580c" },
+        { val: lq.pdl, title: "PDL", color: "#ea580c" },
+        { val: isIntraday ? lq.or_hi : null, title: "OR Hi", color: "#64748b" },
+        { val: isIntraday ? lq.or_lo : null, title: "OR Lo", color: "#64748b" },
+      ];
+      for (const item of lqSpecs) {
+        if (item.val != null && Number.isFinite(item.val)) {
+          levelLines.push(
+            candleSeries.createPriceLine({
+              price: item.val,
+              color: item.color,
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: item.title,
+            }),
+          );
+        }
+      }
+    }
+
+    candleSeries.setMarkers(combinedMarkers);
+
+    const swingLines: IPriceLine[] = [];
+    const setupSt = swingEnabled && barInterval === "1d" ? swingData?.state : null;
+    if (setupSt && setupSt.state === "FORMING") {
+      if (setupSt.trigger != null) {
+        swingLines.push(
+          candleSeries.createPriceLine({
+            price: setupSt.trigger,
+            color: palette.swingTheme.liveColor,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: `BUY > ${setupSt.trigger}`,
+          }),
+        );
+      }
+      if (setupSt.stop != null) {
+        swingLines.push(
+          candleSeries.createPriceLine({
+            price: setupSt.stop,
+            color: palette.swingTheme.lossColor,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: `SWING SL`,
+          }),
+        );
+      }
+      if (setupSt.target != null) {
+        swingLines.push(
+          candleSeries.createPriceLine({
+            price: setupSt.target,
+            color: palette.swingTheme.winColor,
+            lineWidth: 1,
+            lineStyle: LineStyle.Dashed,
+            axisLabelVisible: true,
+            title: `TARGET 3R`,
+          }),
+        );
+      }
+    }
 
     chartRefs.current = {
       chart,
       ma20Series,
       ma50Series,
       ma200Series,
+      vwapSeries,
       candleSeries,
       volumeSeries,
       supportPrimitive,
       resistancePrimitive,
+      smcPrimitive,
+      swingPrimitive,
       intradayMaLines,
       levelLines,
+      swingLines,
     };
 
     const candleLookup = new Map<number, { candle: ChartCandle; prevClose: number | null }>();
@@ -703,12 +969,16 @@ export default function StockPriceChart({
         ma20Series: null,
         ma50Series: null,
         ma200Series: null,
+        vwapSeries: null,
         candleSeries: null,
         volumeSeries: null,
         supportPrimitive: null,
         resistancePrimitive: null,
+        smcPrimitive: null,
+        swingPrimitive: null,
         intradayMaLines: [],
         levelLines: [],
+        swingLines: [],
       };
     };
   }, [chartData, status, timeframe, barInterval, activeCandles]);
@@ -765,10 +1035,14 @@ export default function StockPriceChart({
     refs.ma20Series?.applyOptions({ visible: overlays.ma20 });
     refs.ma50Series?.applyOptions({ visible: overlays.ma50 });
     refs.ma200Series?.applyOptions({ visible: overlays.ma200 });
+    refs.vwapSeries?.applyOptions({ visible: overlays.vwap });
     refs.supportPrimitive?.setTheme(palette.supportTheme);
     refs.resistancePrimitive?.setTheme(palette.resistanceTheme);
+    refs.swingPrimitive?.setTheme(palette.swingTheme);
     refs.supportPrimitive?.setZones(overlays.support ? chartData.support_zones || [] : []);
     refs.resistancePrimitive?.setZones(overlays.resistance ? chartData.resistance_zones || [] : []);
+    refs.smcPrimitive?.setZones(overlays.smcZones ? smcFormattedZones : []);
+    refs.swingPrimitive?.setBoxes(swingEnabled ? swingBoxes : []);
 
     if (barInterval !== "1d" && refs.candleSeries) {
       for (const line of refs.intradayMaLines) {
@@ -828,14 +1102,95 @@ export default function StockPriceChart({
           );
         }
       }
-      refs.candleSeries.setMarkers(overlays.events ? dealMarkers : []);
+      if (overlays.liquidity && chartData.smc?.liquidity) {
+        const lq = chartData.smc.liquidity;
+        const lqSpecs: Array<{ val: number | null; title: string; color: string }> = [
+          { val: lq.pdh, title: "PDH", color: "#ea580c" },
+          { val: lq.pdl, title: "PDL", color: "#ea580c" },
+          { val: barInterval !== "1d" ? lq.or_hi : null, title: "OR Hi", color: "#64748b" },
+          { val: barInterval !== "1d" ? lq.or_lo : null, title: "OR Lo", color: "#64748b" },
+        ];
+        for (const item of lqSpecs) {
+          if (item.val != null && Number.isFinite(item.val)) {
+            refs.levelLines.push(
+              refs.candleSeries.createPriceLine({
+                price: item.val,
+                color: item.color,
+                lineWidth: 1,
+                lineStyle: LineStyle.Dashed,
+                axisLabelVisible: true,
+                title: item.title,
+              }),
+            );
+          }
+        }
+      }
+      for (const line of refs.swingLines) {
+        refs.candleSeries.removePriceLine(line);
+      }
+      refs.swingLines = [];
+      const setupSt = swingEnabled && barInterval === "1d" ? swingData?.state : null;
+      if (setupSt && setupSt.state === "FORMING") {
+        if (setupSt.trigger != null) {
+          refs.swingLines.push(
+            refs.candleSeries.createPriceLine({
+              price: setupSt.trigger,
+              color: palette.swingTheme.liveColor,
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: `BUY > ${setupSt.trigger}`,
+            }),
+          );
+        }
+        if (setupSt.stop != null) {
+          refs.swingLines.push(
+            refs.candleSeries.createPriceLine({
+              price: setupSt.stop,
+              color: palette.swingTheme.lossColor,
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "SWING SL",
+            }),
+          );
+        }
+        if (setupSt.target != null) {
+          refs.swingLines.push(
+            refs.candleSeries.createPriceLine({
+              price: setupSt.target,
+              color: palette.swingTheme.winColor,
+              lineWidth: 1,
+              lineStyle: LineStyle.Dashed,
+              axisLabelVisible: true,
+              title: "TARGET 3R",
+            }),
+          );
+        }
+      }
+      refs.candleSeries.setMarkers(combinedMarkers);
     }
-  }, [overlays, chartData, barInterval, fairValue, hardStop, dealMarkers, colorSchemeNonce]);
+  }, [overlays, chartData, barInterval, fairValue, hardStop, combinedMarkers, smcFormattedZones, swingEnabled, swingBoxes, swingData, colorSchemeNonce]);
+
+  useEffect(() => {
+    if (!focusTradeRequest || !chartRefs.current.chart || !activeCandles.length) return;
+    const targetIso = candleDateIso(focusTradeRequest.tIn);
+    const idx = activeCandles.findIndex(
+      (c) => c.time >= focusTradeRequest.tIn || candleDateIso(c.time) === targetIso,
+    );
+    if (idx >= 0) {
+      chartRefs.current.chart.timeScale().setVisibleLogicalRange({
+        from: Math.max(0, idx - 35),
+        to: Math.min(activeCandles.length + 6, idx + 65),
+      });
+    }
+  }, [focusTradeRequest, activeCandles]);
 
   const latestMa = chartData?.moving_averages?.latest;
   const supportCount = chartData?.support_zones?.length || 0;
   const resistanceCount = chartData?.resistance_zones?.length || 0;
-  const dealCount = bulkDeals.length + blockDeals.length;
+  const dealCount = bulkDeals.length + blockDeals.length + insiderDeals.length + sastDeals.length;
+  const swingTradeCount = swingData?.trades?.length || 0;
   const hasLevels =
     (fairValue != null && Number.isFinite(fairValue) && fairValue > 0) ||
     (hardStop != null && Number.isFinite(hardStop) && hardStop > 0);
@@ -941,6 +1296,50 @@ export default function StockPriceChart({
           <span className="overlay-dot is-ev" aria-hidden="true" />
           <span>Events &amp; Deals{dealCount > 0 ? ` (${dealCount})` : ""}</span>
         </button>
+        <button
+          type="button"
+          className={`overlay-pill ${overlays.smcZones ? "is-active" : ""}`}
+          aria-pressed={overlays.smcZones}
+          onClick={() => toggleOverlay("smcZones")}
+          title="Toggle Smart Money Order Blocks, Fair Value Gaps & BOS/CHoCH structure"
+        >
+          <span className="overlay-dot is-smc" aria-hidden="true" />
+          <span>SMC OB/FVG{smcFormattedZones.length > 0 ? ` (${smcFormattedZones.length})` : ""}</span>
+        </button>
+        <button
+          type="button"
+          className={`overlay-pill ${overlays.liquidity ? "is-active" : ""}`}
+          aria-pressed={overlays.liquidity}
+          onClick={() => toggleOverlay("liquidity")}
+          title="Toggle Previous Day High/Low & Opening Range levels"
+        >
+          <span className="overlay-dot is-liq" aria-hidden="true" />
+          <span>PDH / PDL</span>
+        </button>
+        {barInterval !== "1d" && Boolean(chartData?.smc?.vwap_series?.length) && (
+          <button
+            type="button"
+            className={`overlay-pill ${overlays.vwap ? "is-active" : ""}`}
+            aria-pressed={overlays.vwap}
+            onClick={() => toggleOverlay("vwap")}
+          >
+            <span className="overlay-dot is-vwap" aria-hidden="true" />
+            <span>VWAP</span>
+            {chartData?.smc?.vwap_latest != null && <strong>{formatPrice(chartData.smc.vwap_latest)}</strong>}
+          </button>
+        )}
+        {onToggleSwing && (
+          <button
+            type="button"
+            className={`overlay-pill ${swingEnabled ? "is-active" : ""}`}
+            aria-pressed={swingEnabled}
+            onClick={onToggleSwing}
+            title="Toggle Market Lab Swing System trades & R:R boxes on daily chart"
+          >
+            <span className="overlay-dot is-swing" aria-hidden="true" />
+            <span>Swing Trades{swingTradeCount > 0 ? ` (${swingTradeCount})` : ""}</span>
+          </button>
+        )}
       </div>
 
       <div className="stock-price-chart-shell" aria-label={`${symbol} price chart`}>
@@ -982,7 +1381,7 @@ export default function StockPriceChart({
             )}
             {dealCount > 0 && (
               <span>
-                Block/Bulk: <strong>{dealCount}</strong>
+                Deals &amp; Filings: <strong>{dealCount}</strong>
               </span>
             )}
           </div>

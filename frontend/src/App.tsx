@@ -1277,6 +1277,10 @@ export default function App() {
         quoteSource={snapshot?.source}
         quoteUpdatedAt={snapshot?.updated_at_ist}
         timeframeLabel={activeTimeframeLabel.toLowerCase()}
+        onSelectSymbol={(sym) => {
+          setSelectedSymbol(sym);
+          setDrawerOpen(true);
+        }}
         onClose={() => setDrawerOpen(false)}
       />
     </div>

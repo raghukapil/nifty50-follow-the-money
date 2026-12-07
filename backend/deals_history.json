@@ -1,0 +1,62 @@
+[
+  {
+    "kind": "BULK",
+    "symbol": "TATAELXSI",
+    "date": "2026-12-07",
+    "client": "GRAVITON RESEARCH CAPITAL LLP",
+    "clientName": "GRAVITON RESEARCH CAPITAL LLP",
+    "role": "Institutional / Client",
+    "side": "SELL",
+    "buySell": "SELL",
+    "quantity": 456482,
+    "price": 4072.45,
+    "value_cr": 185.9,
+    "pct_equity": null,
+    "source": "NSE_LIVE"
+  },
+  {
+    "kind": "BULK",
+    "symbol": "KPITTECH",
+    "date": "2026-12-07",
+    "client": "GRAVITON RESEARCH CAPITAL LLP",
+    "clientName": "GRAVITON RESEARCH CAPITAL LLP",
+    "role": "Institutional / Client",
+    "side": "BUY",
+    "buySell": "BUY",
+    "quantity": 1421057,
+    "price": 542.38,
+    "value_cr": 77.08,
+    "pct_equity": null,
+    "source": "NSE_LIVE"
+  },
+  {
+    "kind": "BULK",
+    "symbol": "TATAELXSI",
+    "date": "2026-12-07",
+    "client": "GRAVITON RESEARCH CAPITAL LLP",
+    "clientName": "GRAVITON RESEARCH CAPITAL LLP",
+    "role": "Institutional / Client",
+    "side": "BUY",
+    "buySell": "BUY",
+    "quantity": 459994,
+    "price": 4066.97,
+    "value_cr": 187.08,
+    "pct_equity": null,
+    "source": "NSE_LIVE"
+  },
+  {
+    "kind": "BULK",
+    "symbol": "KPITTECH",
+    "date": "2026-12-07",
+    "client": "GRAVITON RESEARCH CAPITAL LLP",
+    "clientName": "GRAVITON RESEARCH CAPITAL LLP",
+    "role": "Institutional / Client",
+    "side": "SELL",
+    "buySell": "SELL",
+    "quantity": 1424492,
+    "price": 543.08,
+    "value_cr": 77.36,
+    "pct_equity": null,
+    "source": "NSE_LIVE"
+  }
+]

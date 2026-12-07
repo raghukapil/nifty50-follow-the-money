@@ -879,6 +879,37 @@ def test_fundamentals_cache_does_not_cache_none():
         main.fundamentals_cache.pop("RELIANCE", None)
 
 
+def test_deals_summary_and_insider_sast_integration():
+    res = build_stock_analysis(
+        symbol="TCS",
+        stock_snapshot=_base_stock("TCS", "IT", 4000.0, mfm=0.25),
+        technical_summary=_base_tech(),
+        support_zones=[{"label": "S1", "low": 3880.0, "high": 3940.0, "strength": 3}],
+        resistance_zones=[],
+        fundamentals=_strong_fundamentals(4000.0),
+        nse_info={"delivery_pct": 55.0, "governance_alerts": []},
+        symbol_deals={
+            "bulk_deals": [
+                {"kind": "BULK", "symbol": "TCS", "date": "2026-12-04", "client": "Fund A", "side": "BUY", "quantity": 100000, "price": 4000.0, "value_cr": 40.0}
+            ],
+            "block_deals": [],
+            "insider_deals": [
+                {"kind": "INSIDER", "symbol": "TCS", "date": "2026-12-03", "client": "Promoter Trust", "role": "Promoter", "side": "BUY", "quantity": 25000, "price": 4000.0, "value_cr": 10.0}
+            ],
+            "sast_deals": [],
+        },
+    )
+    ds = res["deals_summary"]
+    assert ds["total_count"] == 2
+    assert ds["bulk_count"] == 1
+    assert ds["insider_count"] == 1
+    assert ds["net_buy_cr"] == 50.0
+    assert ds["net_value_cr"] == 50.0
+    assert ds["promoter_activity"] == "NET_ACCUMULATION"
+    assert ds["latest_deal_date"] == "2026-12-04"
+    assert any(r["key"] == "deals_activity" for r in res["tabs"]["flow_technicals"])
+
+
 if __name__ == "__main__":
     test_invest_verdict()
     test_hold_and_average_verdict()
@@ -894,4 +925,5 @@ if __name__ == "__main__":
     test_yahoo_timeseries_and_screener_parsers()
     test_fetch_stock_fundamentals_fallback_merge()
     test_fundamentals_cache_does_not_cache_none()
+    test_deals_summary_and_insider_sast_integration()
     print("ALL STOCK ADVISOR TESTS PASSED")

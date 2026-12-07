@@ -260,10 +260,112 @@ def test_refresh_institutional_data_cooldown_and_force_retry():
     asyncio.run(_run())
 
 
+def test_deal_normalization_dedupe_and_persistence():
+    norm_bulk = nse_client.normalize_deal_record(
+        {
+            "symbol": "RELIANCE",
+            "date": "05-Dec-2026",
+            "clientName": "Morgan Stanley Asia",
+            "buySell": "BUY",
+            "qty": "500,000",
+            "watp": "1,400.00",
+        },
+        kind="BULK",
+        source="NSE_LIVE",
+    )
+    assert norm_bulk is not None
+    assert norm_bulk["date"] == "2026-12-05"
+    assert norm_bulk["side"] == "BUY"
+    assert norm_bulk["quantity"] == 500000
+    assert norm_bulk["price"] == 1400.0
+    assert norm_bulk["value_cr"] == 70.0
+
+    norm_pit = nse_client.normalize_deal_record(
+        {
+            "symbol": "TCS",
+            "acqfromDt": "01-Dec-2026",
+            "acqName": "Promoter Trust",
+            "personCategory": "Promoter Group",
+            "tdpTransactionType": "Market Purchase",
+            "secAcq": "10000",
+            "secVal": "40000000",
+            "afterAcqSharesPer": "12.345",
+        },
+        kind="INSIDER",
+        source="NSE_ARCHIVE",
+    )
+    assert norm_pit is not None
+    assert norm_pit["kind"] == "INSIDER"
+    assert norm_pit["side"] == "BUY"
+    assert norm_pit["value_cr"] == 4.0
+    assert norm_pit["price"] == 4000.0
+    assert norm_pit["pct_equity"] == 12.345
+
+    deduped = nse_client.dedupe_deals([norm_bulk, dict(norm_bulk), norm_pit])
+    assert len(deduped) == 2
+
+    async def _run_hist():
+        c = nse_client.NSEClient()
+        orig_get = c._get_json
+
+        async def _fake_get(url: str):
+            if "bulk-deals" in url:
+                return {"data": [{"BD_SYMBOL": "TCS", "BD_DT_DATE": "04-Dec-2026", "BD_CLIENT_NAME": "Fund A", "BD_BUY_SELL": "BUY", "BD_QTY_TRD": "1000", "BD_TP_WATP": "4000"}]}
+            if "block-deals" in url:
+                return {"data": []}
+            if "corporates-pit" in url:
+                return {"data": [{"symbol": "TCS", "acqfromDt": "03-Dec-2026", "acqName": "Director X", "personCategory": "Director", "tdpTransactionType": "Sale", "secAcq": "500", "secVal": "2000000"}]}
+            if "corporate-sast-reg29" in url:
+                return {"data": [{"symbol": "TCS", "timestamp": "02-Dec-2026", "acquirerName": "LIC", "acqSaleType": "Sale", "acqType": "Equity shares", "noOfShareAcq": None, "noOfShareSale": "5500", "totAftShare": "5.12"}]}
+            return {}
+
+        c._get_json = _fake_get
+        try:
+            hist = await c.fetch_historical_deals("TCS", days=180)
+            corp = await c.fetch_insider_and_sast("TCS")
+            assert len(hist["bulk_deals"]) == 1
+            assert hist["bulk_deals"][0]["client"] == "Fund A"
+            assert len(corp["insider_deals"]) == 1
+            assert corp["insider_deals"][0]["side"] == "SELL"
+            assert len(corp["sast_deals"]) == 1
+            assert corp["sast_deals"][0]["side"] == "SELL"
+            assert corp["sast_deals"][0]["quantity"] == 5500
+            assert corp["sast_deals"][0]["pct_equity"] == 5.12
+        finally:
+            c._get_json = orig_get
+            await c.close()
+
+    asyncio.run(_run_hist())
+
+
+def test_httpx_brotli_decoding():
+    import brotli
+
+    payload = b'{"ok": true, "symbol": "INFY"}'
+    compressed = brotli.compress(payload)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            request=request,
+            content=compressed,
+            headers={"Content-Encoding": "br", "Content-Type": "application/json"},
+        )
+
+    async def _run():
+        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+            resp = await client.get("https://example.test/api")
+            assert resp.json() == {"ok": True, "symbol": "INFY"}
+
+    asyncio.run(_run())
+
+
 if __name__ == "__main__":
     test_format_nse_error_403_and_other_errors()
     test_browser_headers_complete()
     test_prime_cookies_fallback_to_warmup_url_on_403()
     test_nse_proxy_url_wiring()
     test_refresh_institutional_data_cooldown_and_force_retry()
+    test_deal_normalization_dedupe_and_persistence()
+    test_httpx_brotli_decoding()
     print("ALL NSE CLIENT TESTS PASSED")

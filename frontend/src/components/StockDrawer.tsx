@@ -2,18 +2,30 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
   AdvisorMetricRow,
   AdvisorVerdict,
+  DealRecord,
   StockAnalysisData,
   StockChartData,
   StockFlow,
+  SwingTrade,
+  SwingTradesData,
 } from "../types";
 import { formatCr, formatPct, formatPrice } from "../utils/format";
 import StockPriceChart, { type ChartBarInterval, type ChartTimeframe } from "./StockPriceChart";
+import {
+  DealsVisualSummary,
+  FinancialTrendChart,
+  ScorePillarsVisual,
+  SectorPeersChart,
+  ShareholdingVisual,
+  SwotMatrix,
+} from "./StockVisuals";
 
 interface StockDrawerProps {
   stock: StockFlow | null;
   quoteSource?: string;
   quoteUpdatedAt?: string;
   timeframeLabel?: string;
+  onSelectSymbol?: (symbol: string) => void;
   onClose: () => void;
 }
 
@@ -22,11 +34,15 @@ type ResearchTabKey =
   | "growth_quality"
   | "balance_sheet"
   | "flow_technicals"
+  | "deals_disclosures"
   | "red_flags_catalysts";
+
+type DealKindFilter = "ALL" | "BULK" | "BLOCK" | "INSIDER" | "SAST";
 
 const API_BASE = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/+$/, "");
 
 const CHART_TIMEFRAMES: ReadonlyArray<{ key: ChartTimeframe; label: string; windowLabel: string }> = [
+  { key: "5y", label: "5Y", windowLabel: "5 years" },
   { key: "1y", label: "1Y", windowLabel: "1 year" },
   { key: "6m", label: "6M", windowLabel: "6 months" },
   { key: "3m", label: "3M", windowLabel: "3 months" },
@@ -53,6 +69,7 @@ const RESEARCH_TABS: ReadonlyArray<{ key: ResearchTabKey; label: string }> = [
   { key: "growth_quality", label: "Growth & Quality" },
   { key: "balance_sheet", label: "Balance Sheet & Cash" },
   { key: "flow_technicals", label: "Flow & Technicals" },
+  { key: "deals_disclosures", label: "Deals & Disclosures" },
   { key: "red_flags_catalysts", label: "Red Flags & Catalysts" },
 ];
 
@@ -88,6 +105,47 @@ function formatAlignment(raw: string | null | undefined): string {
 function dealVal(deal: Record<string, unknown>, keys: string[]): string {
   const found = keys.map((k) => deal[k]).find((v) => v !== undefined && v !== null && v !== "");
   return found === undefined ? "—" : String(found);
+}
+
+function formatDealQty(val: unknown): string {
+  if (val === undefined || val === null || val === "") return "—";
+  const num = Number(String(val).replace(/,/g, ""));
+  return Number.isFinite(num) ? Math.round(num).toLocaleString("en-IN") : String(val);
+}
+
+function formatDealPrice(val: unknown): string {
+  if (val === undefined || val === null || val === "") return "—";
+  const num = Number(String(val).replace(/,/g, ""));
+  return Number.isFinite(num) ? formatPrice(num) : String(val);
+}
+
+function formatSwingDate(unixSeconds: number): string {
+  return new Date(unixSeconds * 1000).toLocaleDateString("en-IN", {
+    timeZone: "Asia/Kolkata",
+    day: "2-digit",
+    month: "short",
+    year: "2-digit",
+  });
+}
+
+function SwingRiskRewardBar({ entry, stop, target }: { entry: number; stop: number; target?: number | null }) {
+  const risk = Math.abs(entry - stop);
+  const reward = target != null ? Math.abs(target - entry) : null;
+  if (!reward || risk <= 0) return null;
+  const total = risk + reward;
+  return (
+    <div className="swing-rr-wrap">
+      <div className="swing-rr-track" aria-hidden="true">
+        <i className="is-risk" style={{ width: `${(risk / total) * 100}%` }} />
+        <i className="is-reward" style={{ width: `${(reward / total) * 100}%` }} />
+      </div>
+      <div className="swing-rr-labels">
+        <span className="dn">Risk ₹{risk.toFixed(1)} ({((risk / entry) * 100).toFixed(1)}%)</span>
+        <strong>1 : {(reward / risk).toFixed(1)}</strong>
+        <span className="up">Reward ₹{reward.toFixed(1)} ({((reward / entry) * 100).toFixed(1)}%)</span>
+      </div>
+    </div>
+  );
 }
 
 type FootballPinKey = "bear" | "fair" | "bull" | "cmp";
@@ -363,7 +421,7 @@ function MetricCard({ row }: { row: AdvisorMetricRow; key?: string }) {
   );
 }
 
-export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timeframeLabel = "today", onClose }: StockDrawerProps) {
+export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timeframeLabel = "today", onSelectSymbol, onClose }: StockDrawerProps) {
   const dialogRef = useRef<HTMLDialogElement | null>(null);
   const [chartTimeframe, setChartTimeframe] = useState<ChartTimeframe>("1w");
   const [barInterval, setBarInterval] = useState<ChartBarInterval>("15m");
@@ -373,6 +431,18 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
   const [analysisError, setAnalysisError] = useState<string | null>(null);
   const [analysisAttempt, setAnalysisAttempt] = useState(0);
   const [activeTab, setActiveTab] = useState<ResearchTabKey>("valuation");
+  const [dealFilter, setDealFilter] = useState<DealKindFilter>("ALL");
+  const [showSwotQuick, setShowSwotQuick] = useState(false);
+  const [refreshingDeals, setRefreshingDeals] = useState(false);
+  const [showExtraTechnicalCards, setShowExtraTechnicalCards] = useState(false);
+
+  const [swingEnabled, setSwingEnabled] = useState(false);
+  const [swingStrat, setSwingStrat] = useState("VCP tightening break");
+  const [swingExit, setSwingExit] = useState("rr3_40");
+  const [swingData, setSwingData] = useState<SwingTradesData | null>(null);
+  const [swingStatus, setSwingStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [hoveredTradeTs, setHoveredTradeTs] = useState<number | null>(null);
+  const [focusTradeRequest, setFocusTradeRequest] = useState<{ tIn: number; nonce: number } | null>(null);
 
   useEffect(() => {
     const dialog = dialogRef.current;
@@ -385,9 +455,47 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
     setAnalysis(null);
     setAnalysisError(null);
     setActiveTab("valuation");
+    setDealFilter("ALL");
     setChartTimeframe("1w");
     setBarInterval("15m");
+    setSwingData(null);
+    setSwingStatus("idle");
+    setHoveredTradeTs(null);
+    setFocusTradeRequest(null);
+    setShowExtraTechnicalCards(false);
   }, [stock?.symbol]);
+
+  useEffect(() => {
+    if (!swingEnabled || !stock?.symbol) return;
+    let active = true;
+    const controller = new AbortController();
+    setSwingStatus("loading");
+    const params = new URLSearchParams({ strat: swingStrat, exit: swingExit });
+    fetch(`${API_BASE}/api/stocks/${encodeURIComponent(stock.symbol)}/swing?${params.toString()}`, {
+      signal: controller.signal,
+    })
+      .then(async (res) => {
+        if (!res.ok) {
+          const detail = await res.json().catch(() => null);
+          throw new Error(detail?.detail || `Swing system unavailable (${res.status}).`);
+        }
+        return res.json() as Promise<SwingTradesData>;
+      })
+      .then((data) => {
+        if (!active) return;
+        setSwingData(data);
+        setSwingStatus("ready");
+      })
+      .catch(() => {
+        if (active && !controller.signal.aborted) {
+          setSwingStatus("error");
+        }
+      });
+    return () => {
+      active = false;
+      controller.abort();
+    };
+  }, [swingEnabled, stock?.symbol, swingStrat, swingExit]);
 
   useEffect(() => {
     if (!stock?.symbol) {
@@ -444,6 +552,32 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
       : `${date.toLocaleString("en-IN", { hour: "2-digit", minute: "2-digit", day: "numeric", month: "short", hour12: false, timeZone: "Asia/Kolkata" })} IST`;
   }, [quoteUpdatedAt]);
 
+  const bulkList: DealRecord[] = useMemo(
+    () => (analysis?.bulk_deals ?? []).map((d) => ({ ...d, kind: String(d.kind || "BULK") } as DealRecord)),
+    [analysis?.bulk_deals],
+  );
+  const blockList: DealRecord[] = useMemo(
+    () => (analysis?.block_deals ?? []).map((d) => ({ ...d, kind: String(d.kind || "BLOCK") } as DealRecord)),
+    [analysis?.block_deals],
+  );
+  const insiderList: DealRecord[] = useMemo(
+    () => (analysis?.insider_deals ?? []).map((d) => ({ ...d, kind: String(d.kind || "INSIDER") })),
+    [analysis?.insider_deals],
+  );
+  const sastList: DealRecord[] = useMemo(
+    () => (analysis?.sast_deals ?? []).map((d) => ({ ...d, kind: String(d.kind || "SAST") })),
+    [analysis?.sast_deals],
+  );
+  const unifiedDeals = useMemo(() => {
+    const all = [...blockList, ...bulkList, ...insiderList, ...sastList];
+    return all.sort((a, b) => String(b.date || b.tradeDate || "").localeCompare(String(a.date || a.tradeDate || "")));
+  }, [blockList, bulkList, insiderList, sastList]);
+
+  const filteredDeals = useMemo(() => {
+    if (dealFilter === "ALL") return unifiedDeals;
+    return unifiedDeals.filter((d) => String(d.kind || "").toUpperCase() === dealFilter);
+  }, [unifiedDeals, dealFilter]);
+
   if (!stock) return null;
 
   const tech = chartData?.technical_summary ?? null;
@@ -462,8 +596,57 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
     tech?.drawdown_52w_pct ??
     (stock.w52_high > 0 ? ((stock.price - stock.w52_high) / stock.w52_high) * 100 : null);
 
-  const tabRows = analysis?.tabs?.[activeTab] ?? [];
-  const dealCount = (analysis?.bulk_deals?.length ?? 0) + (analysis?.block_deals?.length ?? 0);
+  const tabRows = analysis?.tabs?.[activeTab === "deals_disclosures" ? "flow_technicals" : activeTab] ?? [];
+  const dealCount = unifiedDeals.length;
+
+  const handleToggleSwing = () => {
+    setSwingEnabled((prev) => {
+      const next = !prev;
+      if (next) {
+        if (barInterval !== "1d") setBarInterval("1d");
+        if (chartTimeframe === "1w" || chartTimeframe === "3m") setChartTimeframe("1y");
+      }
+      return next;
+    });
+  };
+
+  const handleRefreshDeals = async () => {
+    if (!stock?.symbol || refreshingDeals) return;
+    setRefreshingDeals(true);
+    try {
+      const res = await fetch(`${API_BASE}/api/stocks/${encodeURIComponent(stock.symbol)}/deals?refresh=true`);
+      if (res.ok) {
+        const fresh = await res.json();
+        setAnalysis((prev) =>
+          prev
+            ? {
+                ...prev,
+                bulk_deals: fresh.bulk_deals ?? prev.bulk_deals,
+                block_deals: fresh.block_deals ?? prev.block_deals,
+                insider_deals: fresh.insider_deals ?? prev.insider_deals,
+                sast_deals: fresh.sast_deals ?? prev.sast_deals,
+              }
+            : prev,
+        );
+      }
+    } catch {
+      // Ignore refresh errors silently
+    } finally {
+      setRefreshingDeals(false);
+    }
+  };
+
+  const handleFocusTrade = (t: SwingTrade) => {
+    if (barInterval !== "1d") setBarInterval("1d");
+    // Ensure 5y window if trade is older than 1 year
+    const ageDays = (Date.now() / 1000 - t.t_in) / 86400;
+    if (ageDays > 330 && chartTimeframe !== "5y") {
+      setChartTimeframe("5y");
+    } else if (chartTimeframe === "1w" || chartTimeframe === "3m") {
+      setChartTimeframe("1y");
+    }
+    setFocusTradeRequest((prev) => ({ tIn: t.t_in, nonce: (prev?.nonce ?? 0) + 1 }));
+  };
 
   const handleTimeframeSelect = (nextTf: ChartTimeframe) => {
     setChartTimeframe(nextTf);
@@ -591,6 +774,30 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
             </div>
 
             <p className="stock-verdict-thesis">{analysis.thesis}</p>
+
+            <ScorePillarsVisual
+              potential={analysis.scores.potential}
+              fundamental={analysis.scores.fundamental}
+              technical={analysis.scores.technical}
+              pillars={analysis.score_pillars}
+              onSelectPillar={(tabKey) => {
+                setActiveTab(tabKey as ResearchTabKey);
+                document.getElementById(`research-tab-${tabKey}`)?.scrollIntoView({ behavior: "smooth", block: "nearest" });
+              }}
+            />
+
+            {analysis.swot && (
+              <div className="visual-swot-toggle-wrap">
+                <button
+                  type="button"
+                  className="deals-link-btn"
+                  onClick={() => setShowSwotQuick((v) => !v)}
+                >
+                  {showSwotQuick ? "Hide SWOT Snapshot ▲" : "View SWOT Snapshot ▼"}
+                </button>
+                {showSwotQuick && <SwotMatrix swot={analysis.swot} />}
+              </div>
+            )}
 
             {analysis.override_alert && (
               <div className="stock-override-alert" role="alert">
@@ -755,18 +962,235 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
             hardStop={analysis?.playbook?.hard_stop}
             bulkDeals={analysis?.bulk_deals}
             blockDeals={analysis?.block_deals}
+            insiderDeals={analysis?.insider_deals}
+            sastDeals={analysis?.sast_deals}
             nextEarningsDate={analysis?.valuation_summary?.next_earnings_date}
             daysToEarnings={analysis?.valuation_summary?.days_to_earnings}
+            swingEnabled={swingEnabled}
+            onToggleSwing={handleToggleSwing}
+            swingData={swingData}
+            hoveredTradeTs={hoveredTradeTs}
+            focusTradeRequest={focusTradeRequest}
           />
           <p className="stock-chart-disclaimer">
             {barInterval !== "1d"
               ? `${activeBarMeta.label} bars (${activeTfMeta.label} window), latest 20/50/200 DMA levels, support & resistance`
-              : "Daily candles, SMAs, swing-low support, swing-high resistance & deal markers"}{" "}
+              : "Daily candles, SMAs, swing-low support, swing-high resistance, deal markers & swing trades"}{" "}
             via Yahoo Finance &amp; NSE. Quote source: {quoteSource || "app feed"} · updated {updatedLabel}.
           </p>
         </section>
 
         <aside className="stock-modal-info" aria-label="Important stock information">
+          <section className="stock-info-card swing-system-card" aria-label="Swing system trades and risk reward">
+            <div className="swing-card-head">
+              <h3>Swing System</h3>
+              <span className="swing-card-meta">
+                {swingEnabled && swingData ? `after ${swingData.cost_pct}% costs` : "Off"}
+              </span>
+            </div>
+            {!swingEnabled ? (
+              <button type="button" className="swing-enable-btn" onClick={handleToggleSwing}>
+                ▶ Show swing trades &amp; risk:reward
+              </button>
+            ) : (
+              <>
+                <div className="swing-controls-row">
+                  <select
+                    aria-label="Swing strategy"
+                    className="swing-select"
+                    value={swingStrat}
+                    onChange={(e) => setSwingStrat(e.target.value)}
+                  >
+                    {(swingData?.strategies ?? ["VCP tightening break"]).map((s) => (
+                      <option key={s} value={s}>
+                        {s === "VCP tightening break" ? `★ ${s}` : s}
+                      </option>
+                    ))}
+                  </select>
+                  <select
+                    aria-label="Swing exit rule"
+                    className="swing-select"
+                    value={swingExit}
+                    onChange={(e) => setSwingExit(e.target.value)}
+                  >
+                    {Object.entries(swingData?.exits ?? { rr3_40: "3R or 40 days" }).map(([k, label]) => (
+                      <option key={k} value={k}>
+                        {label}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+
+                {swingStatus === "loading" && !swingData ? (
+                  <p className="research-empty-note">Computing 5-year daily swing setups…</p>
+                ) : swingStatus === "error" ? (
+                  <p className="research-empty-note">Swing system endpoint unavailable right now.</p>
+                ) : swingData ? (
+                  <>
+                    {swingData.note ? (
+                      <p className="research-empty-note">{swingData.note}</p>
+                    ) : (
+                      <>
+                        {swingData.state && (
+                          <div className={`swing-state-box is-${swingData.state.state.toLowerCase()}`}>
+                            {swingData.state.state === "FORMING" ? (
+                              <>
+                                <strong>SETUP READY · waiting for trigger</strong>
+                                <div className="swing-state-detail">
+                                  Buy above <b>{formatPrice(swingData.state.trigger!)}</b> ({swingData.state.dist_pct}% away)
+                                  {swingData.state.vol_need ? ` on ≥${swingData.state.vol_need.toLocaleString("en-IN")} vol` : " on ≥1.3× vol"}
+                                </div>
+                                <div className="swing-state-detail">
+                                  Stop {formatPrice(swingData.state.stop!)} · Target {formatPrice(swingData.state.target!)}
+                                  {swingData.state.risk_pct != null ? ` · Risk ${swingData.state.risk_pct}%` : ""}
+                                </div>
+                                <SwingRiskRewardBar
+                                  entry={swingData.state.trigger!}
+                                  stop={swingData.state.stop!}
+                                  target={swingData.state.target}
+                                />
+                              </>
+                            ) : swingData.state.state === "SIGNAL" ? (
+                              <>
+                                <strong>TRIGGERED at last close</strong>
+                                <div className="swing-state-detail">
+                                  ~{formatPrice(swingData.state.p_in!)} · SL {formatPrice(swingData.state.stop!)}
+                                  {swingData.state.target ? ` · T ${formatPrice(swingData.state.target)}` : ""}
+                                </div>
+                                <SwingRiskRewardBar
+                                  entry={swingData.state.p_in!}
+                                  stop={swingData.state.stop!}
+                                  target={swingData.state.target}
+                                />
+                              </>
+                            ) : swingData.state.state === "OPEN" ? (
+                              <>
+                                <strong>OPEN SWING TRADE</strong>
+                                <div className="swing-state-detail">
+                                  Entry {formatPrice(swingData.state.p_in!)} · SL {formatPrice(swingData.state.stop!)}
+                                  {swingData.state.target ? ` · T ${formatPrice(swingData.state.target)}` : ""}
+                                </div>
+                                <SwingRiskRewardBar
+                                  entry={swingData.state.p_in!}
+                                  stop={swingData.state.stop!}
+                                  target={swingData.state.target}
+                                />
+                              </>
+                            ) : (
+                              <>
+                                <strong>No setup right now</strong>
+                                <div className="swing-checklist">
+                                  <span className={swingData.state.trend ? "up" : "dn"}>
+                                    {swingData.state.trend ? "✓" : "✗"} Uptrend (200/50/20)
+                                  </span>
+                                  <span className={swingData.state.near_high ? "up" : "dn"}>
+                                    {swingData.state.near_high ? "✓" : "✗"} Near 52W high ({swingData.state.from_high ?? "—"}%)
+                                  </span>
+                                  <span className={swingData.state.tight ? "up" : "dn"}>
+                                    {swingData.state.tight ? "✓" : "✗"} Tight 10-day base
+                                  </span>
+                                </div>
+                              </>
+                            )}
+                            <div className="swing-meta-tags">
+                              {swingData.state.rs63 != null && (
+                                <span>RS63: <b className={swingData.state.rs63 >= 0 ? "up" : "dn"}>{formatSignedPct(swingData.state.rs63)}</b></span>
+                              )}
+                              {swingData.state.atr_pct != null && (
+                                <span>ATR%: <b>{swingData.state.atr_pct}%</b></span>
+                              )}
+                              {swingData.candidate && <span className="swing-cand-badge">★ Core System</span>}
+                            </div>
+                            <div className={`swing-mkt-pill ${swingData.state.mkt_up ? "up" : "dn"}`}>
+                              {swingData.state.mkt_up
+                                ? "Market filter ON (Nifty > 200-DMA)"
+                                : "Market filter OFF (Nifty < 200-DMA): wait"}
+                            </div>
+                          </div>
+                        )}
+
+                        <div className="swing-stats-grid">
+                          <div><span>Trades</span><strong>{swingData.summary.n}</strong></div>
+                          <div><span>Win rate</span><strong>{swingData.summary.win != null ? `${swingData.summary.win}%` : "—"}</strong></div>
+                          <div>
+                            <span>Net</span>
+                            <strong className={swingData.summary.totR >= 0 ? "up" : "dn"}>
+                              {swingData.summary.totR > 0 ? "+" : ""}{swingData.summary.totR}R
+                            </strong>
+                          </div>
+                          <div>
+                            <span>Sum %</span>
+                            <strong className={swingData.summary.pct >= 0 ? "up" : "dn"}>
+                              {swingData.summary.pct > 0 ? "+" : ""}{swingData.summary.pct}%
+                            </strong>
+                          </div>
+                          <div>
+                            <span>Avg / trade</span>
+                            <strong className={(swingData.summary.avgR ?? 0) >= 0 ? "up" : "dn"}>
+                              {swingData.summary.avgR != null ? `${swingData.summary.avgR > 0 ? "+" : ""}${swingData.summary.avgR}R` : "—"}
+                            </strong>
+                          </div>
+                          <div>
+                            <span>Avg hold</span>
+                            <strong>
+                              {swingData.days_held.length
+                                ? `${Math.round(swingData.days_held.reduce((a, b) => a + b, 0) / swingData.days_held.length)}d`
+                                : "—"}
+                            </strong>
+                          </div>
+                        </div>
+
+                        <div className="swing-trades-list">
+                          {swingData.trades.length > 0 ? (
+                            [...swingData.trades].reverse().map((t, idx) => {
+                              const isOpen = t.status !== "CLOSED";
+                              const rNum = t.R ?? 0;
+                              return (
+                                <button
+                                  key={`${t.t_in}-${idx}`}
+                                  type="button"
+                                  className={`swing-trade-row ${isOpen ? "is-live" : ""}`}
+                                  onMouseEnter={() => setHoveredTradeTs(t.t_in)}
+                                  onMouseLeave={() => setHoveredTradeTs(null)}
+                                  onClick={() => handleFocusTrade(t)}
+                                  title="Click to focus this trade on the daily chart"
+                                >
+                                  <span>
+                                    {formatSwingDate(t.t_in)} <b className="up">LONG</b>
+                                    {t.days != null ? <small className="swing-hold-tag"> · {t.days}d</small> : null}
+                                  </span>
+                                  <span>
+                                    {isOpen ? (
+                                      <>
+                                        <b className="swing-live-tag">{t.status}</b> ₹{t.p_in} · SL ₹{t.stop}
+                                      </>
+                                    ) : (
+                                      <>
+                                        ₹{t.p_in}→₹{t.p_out}{" "}
+                                        <b className={rNum >= 0 ? "up" : "dn"}>
+                                          {rNum > 0 ? "+" : ""}{rNum}R{t.pct != null ? ` (${t.pct > 0 ? "+" : ""}${t.pct}%)` : ""}
+                                        </b>
+                                      </>
+                                    )}
+                                  </span>
+                                </button>
+                              );
+                            })
+                          ) : (
+                            <div className="research-empty-note">No historical trades for this strategy.</div>
+                          )}
+                        </div>
+                      </>
+                    )}
+                    <button type="button" className="swing-hide-btn" onClick={handleToggleSwing}>
+                      Hide swing overlay
+                    </button>
+                  </>
+                ) : null}
+              </>
+            )}
+          </section>
+
           <section className="stock-info-card">
             <h3>Session &amp; volume</h3>
             <div className="stock-info-row"><span>{timeframeLabel === "today" ? "Previous close" : "Period start close"}</span><strong>{formatPrice(stock.prev_close)}</strong></div>
@@ -781,18 +1205,37 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
                 {rvol != null ? ` · ${rvol.toFixed(2)}x` : ""}
               </strong>
             </div>
+            <div className="stock-info-row">
+              <span>20D Avg / Up-Dn Vol</span>
+              <strong>
+                {tech?.avg_vol_20 != null ? Math.round(tech.avg_vol_20).toLocaleString("en-IN") : "—"}
+                {tech?.up_down_vol_20 != null ? ` · ${tech.up_down_vol_20.toFixed(2)}x` : ""}
+              </strong>
+            </div>
             <div className="stock-info-row"><span>Traded value</span><strong>{formatCr(stock.traded_value_cr, false)}</strong></div>
             <div className="stock-info-row">
-              <span>Delivery % (Today / 20D)</span>
+              <span>Delivery % (Qty)</span>
               <strong>
                 {levels?.delivery_pct != null ? `${levels.delivery_pct.toFixed(1)}%` : "—"}
-                {levels?.delivery_20d_pct != null ? ` vs ${levels.delivery_20d_pct.toFixed(1)}%` : ""}
+                {levels?.delivery_qty != null ? ` (${levels.delivery_qty.toLocaleString("en-IN")})` : ""}
               </strong>
             </div>
           </section>
 
-          <section className="stock-info-card">
-            <h3>MAs, S/R &amp; volatility</h3>
+          <button
+            type="button"
+            className={`sidebar-more-btn ${showExtraTechnicalCards ? "is-open" : ""}`}
+            aria-expanded={showExtraTechnicalCards}
+            onClick={() => setShowExtraTechnicalCards((prev) => !prev)}
+          >
+            <span>{showExtraTechnicalCards ? "▼ Hide MAs, S/R & SMC, 52W & Pressure" : "▶ Show MAs, S/R & SMC, 52W & Pressure"}</span>
+            <span className="sidebar-more-count">{showExtraTechnicalCards ? "Hide" : "+3 cards"}</span>
+          </button>
+
+          {showExtraTechnicalCards && (
+            <>
+              <section className="stock-info-card">
+                <h3>MAs, S/R &amp; SMC</h3>
             {(
               [
                 { label: "20-day MA", val: chartData?.moving_averages?.latest?.ma20, dotClass: "is-ma20" },
@@ -828,7 +1271,8 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
               <span>Regime / Cross</span>
               <strong>
                 {formatAlignment(maAlignment)} · {formatAlignment(crossState)}
-                {slope200 != null ? ` (${formatSignedPct(slope200)})` : ""}
+                {tech?.sessions_since_cross != null ? ` (${tech.sessions_since_cross}d)` : ""}
+                {slope200 != null ? ` · ${formatSignedPct(slope200)}` : ""}
               </strong>
             </div>
             <div className="stock-info-row">
@@ -838,6 +1282,37 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
                 {riskReward != null ? ` · ${riskReward.toFixed(1)}:1` : ""}
               </strong>
             </div>
+            {chartData?.smc && (
+              <div className="stock-support-list">
+                <div className="stock-support-title">Smart Money &amp; Liquidity</div>
+                <div className="stock-info-row">
+                  <span>Structure</span>
+                  <strong className={chartData.smc.last_structure?.dir === "bull" ? "up" : chartData.smc.last_structure?.dir === "bear" ? "dn" : ""}>
+                    {chartData.smc.last_structure
+                      ? `${chartData.smc.last_structure.type} ${chartData.smc.last_structure.dir.toUpperCase()} @ ${formatPrice(chartData.smc.last_structure.level)}`
+                      : "No recent break"}
+                  </strong>
+                </div>
+                <div className="stock-info-row">
+                  <span>PDH / PDL</span>
+                  <strong>
+                    {chartData.smc.liquidity.pdh != null ? formatPrice(chartData.smc.liquidity.pdh) : "—"} /{" "}
+                    {chartData.smc.liquidity.pdl != null ? formatPrice(chartData.smc.liquidity.pdl) : "—"}
+                  </strong>
+                </div>
+                <div className="stock-info-row">
+                  <span>Swept / Buyers</span>
+                  <strong>
+                    {chartData.smc.liquidity.swept.length ? chartData.smc.liquidity.swept.join(", ") : "None"}
+                    {chartData.smc.buyers_pct != null ? ` · ${chartData.smc.buyers_pct}% buyers` : ""}
+                  </strong>
+                </div>
+                <div className="stock-info-row">
+                  <span>Open OB / FVG</span>
+                  <strong>{chartData.smc.order_blocks.length} OB · {chartData.smc.fvgs.length} FVG</strong>
+                </div>
+              </div>
+            )}
             <div className="stock-support-list">
               <div className="stock-support-title">Support &amp; resistance zones</div>
               {chartData?.support_zones?.length ? (
@@ -885,7 +1360,7 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
           <section className="stock-info-card stock-pressure-card">
             <div className="stock-pressure-head">
               <div><h3>Estimated pressure</h3><strong className={stock.est_flow_cr >= 0 ? "up" : "dn"}>{formatCr(stock.est_flow_cr)}</strong></div>
-              <span className="stock-proxy-tag">Proxy</span>
+              <span className="stock-proxy-tag">{stock.direction} · {Math.round(stock.pressure_pct)}%</span>
             </div>
             <div className="stock-info-row" style={{ marginTop: 8 }}>
               <span>MFM / CMF(20) / RSI(14)</span>
@@ -895,6 +1370,8 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
             </div>
             <p>Close-location estimate based on traded value; not exchange-reported net buying.</p>
           </section>
+            </>
+          )}
         </aside>
       </div>
 
@@ -935,6 +1412,9 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
                   onClick={() => setActiveTab(tab.key)}
                 >
                   <span>{tab.label}</span>
+                  {tab.key === "deals_disclosures" && dealCount > 0 && (
+                    <span className="research-tab-badge is-deals">{dealCount}</span>
+                  )}
                   {tab.key === "red_flags_catalysts" && (analysis?.red_flag_count ?? 0) > 0 && (
                     <span className="research-tab-badge">{analysis?.red_flag_count}</span>
                   )}
@@ -972,50 +1452,143 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
               />
             )}
 
-            <div className="research-metrics-grid">
-              {tabRows.map((row) => (
-                <MetricCard key={row.key} row={row} />
-              ))}
-            </div>
-
-            {activeTab === "flow_technicals" && (
-              <div className="research-deals-box">
+            {activeTab === "deals_disclosures" ? (
+              <div className="research-deals-box is-full">
                 <div className="research-deals-head">
-                  <h4>Recent NSE Bulk &amp; Block Deals ({stock.symbol})</h4>
-                  <span>{dealCount} {dealCount === 1 ? "deal" : "deals"}</span>
+                  <div>
+                    <h4>Bulk, Block, Insider (PIT) &amp; SAST Disclosures ({stock.symbol})</h4>
+                    <p className="deals-subnote">
+                      Merged from live NSE large-deal snapshots, 180-day local archive, and NSE PIT/SAST filings.
+                    </p>
+                  </div>
+                  <button
+                    type="button"
+                    className="deals-refresh-btn"
+                    onClick={handleRefreshDeals}
+                    disabled={refreshingDeals}
+                  >
+                    {refreshingDeals ? "Refreshing…" : "Refresh NSE"}
+                  </button>
                 </div>
-                {dealCount > 0 ? (
+
+                <div className="deals-kpi-strip">
+                  <div>
+                    <span>Total Deals</span>
+                    <strong>{dealCount}</strong>
+                  </div>
+                  <div>
+                    <span>Net Deal Value</span>
+                    <strong className={(analysis.deals_summary?.net_value_cr ?? 0) >= 0 ? "up" : "dn"}>
+                      {analysis.deals_summary
+                        ? `₹${analysis.deals_summary.net_value_cr > 0 ? "+" : ""}${analysis.deals_summary.net_value_cr.toFixed(2)} Cr`
+                        : "—"}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Promoter / Insider</span>
+                    <strong
+                      className={
+                        analysis.deals_summary?.promoter_activity === "NET_ACCUMULATION"
+                          ? "up"
+                          : analysis.deals_summary?.promoter_activity === "NET_DISPOSAL"
+                            ? "dn"
+                            : ""
+                      }
+                    >
+                      {formatAlignment(analysis.deals_summary?.promoter_activity || "NONE")}
+                    </strong>
+                  </div>
+                  <div>
+                    <span>Latest Deal Date</span>
+                    <strong>{analysis.deals_summary?.latest_deal_date || "—"}</strong>
+                  </div>
+                </div>
+
+                <DealsVisualSummary deals={filteredDeals} summary={analysis.deals_summary} />
+
+                <div className="deals-filter-pills" role="group" aria-label="Filter deals by type">
+                  {(
+                    [
+                      { key: "ALL", label: "All", count: dealCount },
+                      { key: "BULK", label: "Bulk", count: bulkList.length },
+                      { key: "BLOCK", label: "Block", count: blockList.length },
+                      { key: "INSIDER", label: "Insider (PIT)", count: insiderList.length },
+                      { key: "SAST", label: "SAST", count: sastList.length },
+                    ] as const
+                  ).map((pill) => (
+                    <button
+                      key={pill.key}
+                      type="button"
+                      className={`deals-filter-pill ${dealFilter === pill.key ? "is-active" : ""}`}
+                      onClick={() => setDealFilter(pill.key)}
+                    >
+                      {pill.label} ({pill.count})
+                    </button>
+                  ))}
+                </div>
+
+                {filteredDeals.length > 0 ? (
                   <div className="inst-table-wrap">
                     <table className="inst-table">
                       <thead>
-                        <tr><th>Type</th><th>Date</th><th>Client</th><th>Side</th><th>Qty</th><th>Price</th></tr>
+                        <tr>
+                          <th>Type</th>
+                          <th>Date</th>
+                          <th>Client / Acquirer</th>
+                          <th>Role</th>
+                          <th>Side</th>
+                          <th>Qty</th>
+                          <th>Price</th>
+                          <th>Value</th>
+                          <th>Holding</th>
+                          <th>Filing</th>
+                        </tr>
                       </thead>
                       <tbody>
-                        {(analysis.block_deals ?? []).map((deal, idx) => {
-                          const side = dealVal(deal, ["buySell", "buy_sell", "transactionType", "side"]);
+                        {filteredDeals.map((deal, idx) => {
+                          const kind = String(deal.kind || "BULK").toUpperCase();
+                          const side = dealVal(deal, ["side", "buySell", "buy_sell", "transactionType"]);
                           const sideUpper = side.toUpperCase();
+                          const valCr = deal.value_cr;
+                          const pctEq = deal.pct_equity;
+                          const preEq = deal.pre_holding_pct;
+                          const postEq = deal.post_holding_pct;
+                          const holdingStr =
+                            preEq != null && postEq != null
+                              ? `${preEq.toFixed(2)}%→${postEq.toFixed(2)}%`
+                              : pctEq != null
+                                ? `${pctEq.toFixed(2)}%`
+                                : "—";
                           return (
-                            <tr key={`blk-${idx}`}>
-                              <td><span className="research-source-tag is-live">BLOCK</span></td>
+                            <tr key={`${kind}-${idx}`}>
+                              <td>
+                                <span
+                                  className={`research-source-tag ${
+                                    kind === "INSIDER" || kind === "SAST" ? "is-filing" : "is-live"
+                                  }`}
+                                >
+                                  {kind}
+                                </span>
+                              </td>
                               <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>
-                              <td>{dealVal(deal, ["clientName", "client_name", "client"])}</td>
-                              <td className={sideUpper.includes("BUY") ? "up" : sideUpper.includes("SELL") ? "dn" : ""}>{side}</td>
-                              <td>{dealVal(deal, ["quantity", "qty"])}</td>
-                              <td>{dealVal(deal, ["price", "tradePrice", "trade_price"])}</td>
-                            </tr>
-                          );
-                        })}
-                        {(analysis.bulk_deals ?? []).map((deal, idx) => {
-                          const side = dealVal(deal, ["buySell", "buy_sell", "transactionType", "side"]);
-                          const sideUpper = side.toUpperCase();
-                          return (
-                            <tr key={`bulk-${idx}`}>
-                              <td><span className="research-source-tag is-live">BULK</span></td>
-                              <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>
-                              <td>{dealVal(deal, ["clientName", "client_name", "client"])}</td>
-                              <td className={sideUpper.includes("BUY") ? "up" : sideUpper.includes("SELL") ? "dn" : ""}>{side}</td>
-                              <td>{dealVal(deal, ["quantity", "qty"])}</td>
-                              <td>{dealVal(deal, ["price", "tradePrice", "trade_price"])}</td>
+                              <td className="deals-client-cell">{dealVal(deal, ["client", "clientName", "client_name"])}</td>
+                              <td>{dealVal(deal, ["role", "personCategory", "category"])}</td>
+                              <td className={sideUpper.includes("BUY") ? "up" : sideUpper.includes("SELL") ? "dn" : ""}>
+                                {side}
+                              </td>
+                              <td>{formatDealQty(deal.quantity ?? deal.qty)}</td>
+                              <td>{formatDealPrice(deal.price ?? deal.tradePrice ?? deal.trade_price)}</td>
+                              <td>{typeof valCr === "number" ? `₹${valCr.toFixed(2)} Cr` : "—"}</td>
+                              <td>{holdingStr}</td>
+                              <td>
+                                {deal.filing_url ? (
+                                  <a href={String(deal.filing_url)} target="_blank" rel="noopener noreferrer" className="deals-filing-link">
+                                    ↗
+                                  </a>
+                                ) : (
+                                  "—"
+                                )}
+                              </td>
                             </tr>
                           );
                         })}
@@ -1023,9 +1596,122 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
                     </table>
                   </div>
                 ) : (
-                  <p className="research-empty-note">No recent exchange bulk or block deals reported for {stock.symbol}.</p>
+                  <p className="research-empty-note">
+                    No {dealFilter === "ALL" ? "bulk, block, insider, or SAST" : dealFilter.toLowerCase()} deals recorded for {stock.symbol}. Live &amp; historical NSE filings populate automatically when NSE responds (or via <code>NSE_PROXY_URL</code>).
+                  </p>
                 )}
               </div>
+            ) : (
+              <>
+                {activeTab === "growth_quality" && (
+                  <FinancialTrendChart
+                    quarterly={analysis.quarterly_results}
+                    annual={analysis.annual_financials}
+                  />
+                )}
+
+                {activeTab === "balance_sheet" && (
+                  <ShareholdingVisual history={analysis.shareholding_history} />
+                )}
+
+                <div className="research-metrics-grid">
+                  {tabRows.map((row) => (
+                    <MetricCard key={row.key} row={row} />
+                  ))}
+                </div>
+
+                {activeTab === "flow_technicals" && (
+                  <>
+                    <SectorPeersChart
+                      symbol={stock.symbol}
+                      peers={analysis.peers}
+                      onSelectSymbol={onSelectSymbol}
+                    />
+                    <div className="research-deals-box">
+                      <div className="research-deals-head">
+                        <h4>Recent Deals &amp; Disclosures ({stock.symbol})</h4>
+                        <button
+                          type="button"
+                          className="deals-link-btn"
+                          onClick={() => setActiveTab("deals_disclosures")}
+                        >
+                          Open Deals &amp; Disclosures ({dealCount}) →
+                        </button>
+                      </div>
+                      {dealCount > 0 ? (
+                        <div className="inst-table-wrap">
+                          <table className="inst-table">
+                            <thead>
+                              <tr><th>Type</th><th>Date</th><th>Client</th><th>Side</th><th>Qty</th><th>Price</th><th>Value</th></tr>
+                            </thead>
+                            <tbody>
+                              {unifiedDeals.slice(0, 6).map((deal, idx) => {
+                                const kind = String(deal.kind || "BULK").toUpperCase();
+                                const side = dealVal(deal, ["side", "buySell", "buy_sell", "transactionType"]);
+                                const sideUpper = side.toUpperCase();
+                                return (
+                                  <tr key={`flow-deal-${idx}`}>
+                                    <td><span className="research-source-tag is-live">{kind}</span></td>
+                                    <td>{dealVal(deal, ["date", "tradeDate", "trade_date"])}</td>
+                                    <td className="deals-client-cell">{dealVal(deal, ["client", "clientName", "client_name"])}</td>
+                                    <td className={sideUpper.includes("BUY") ? "up" : sideUpper.includes("SELL") ? "dn" : ""}>{side}</td>
+                                    <td>{formatDealQty(deal.quantity ?? deal.qty)}</td>
+                                    <td>{formatDealPrice(deal.price ?? deal.tradePrice ?? deal.trade_price)}</td>
+                                    <td>{typeof deal.value_cr === "number" ? `₹${deal.value_cr.toFixed(2)} Cr` : "—"}</td>
+                                  </tr>
+                                );
+                              })}
+                            </tbody>
+                          </table>
+                        </div>
+                      ) : (
+                        <p className="research-empty-note">No recent exchange bulk, block, insider, or SAST deals reported for {stock.symbol}.</p>
+                      )}
+                    </div>
+                  </>
+                )}
+
+                {activeTab === "red_flags_catalysts" && (
+                  <div className="visual-catalysts-stack">
+                    {Boolean(analysis.corporate_announcements?.length) && (
+                      <section className="visual-card" aria-label="Recent NSE corporate announcements">
+                        <div className="visual-card-head">
+                          <div>
+                            <h4>Corporate Announcements ({stock.symbol})</h4>
+                            <p className="visual-card-sub">Recent NSE filings across results, dividends, orders &amp; governance</p>
+                          </div>
+                        </div>
+                        <div className="visual-ann-list">
+                          {(analysis.corporate_announcements ?? []).map((ann, idx) => (
+                            <div key={`${ann.date}-${idx}`} className="visual-ann-row">
+                              <div className="visual-ann-meta">
+                                <span className="research-source-tag is-filing">{ann.category}</span>
+                                <small>{ann.date}</small>
+                              </div>
+                              <div className="visual-ann-body">
+                                <strong>{ann.subject}</strong>
+                                {ann.detail && <p>{ann.detail}</p>}
+                              </div>
+                              {ann.attachment && (
+                                <a
+                                  href={ann.attachment}
+                                  target="_blank"
+                                  rel="noopener noreferrer"
+                                  className="deals-filing-link"
+                                  title="Open NSE PDF filing"
+                                >
+                                  PDF ↗
+                                </a>
+                              )}
+                            </div>
+                          ))}
+                        </div>
+                      </section>
+                    )}
+                    <SwotMatrix swot={analysis.swot} />
+                  </div>
+                )}
+              </>
             )}
           </div>
         ) : (

@@ -709,6 +709,24 @@ class YahooFinanceClient:
             or _latest("quarterlyEnterprisesValueEBITDARatio")
         )
 
+        annual_dates = sorted(set(rev_map.keys()) | set(ni_map.keys()))[-5:]
+        annual_financials = []
+        for dt in annual_dates:
+            r_v = rev_map.get(dt)
+            n_v = ni_map.get(dt)
+            o_v = op_inc_map.get(dt)
+            f_v = fcf_map.get(dt)
+            if f_v is None and dt in ocf_map and dt in capex_map:
+                f_v = ocf_map[dt] - abs(capex_map[dt])
+            annual_financials.append({
+                "year": dt[:4],
+                "date": dt,
+                "revenue_cr": round(r_v / 1e7, 1) if r_v is not None else None,
+                "net_income_cr": round(n_v / 1e7, 1) if n_v is not None else None,
+                "op_income_cr": round(o_v / 1e7, 1) if o_v is not None else None,
+                "fcf_cr": round(f_v / 1e7, 1) if f_v is not None else None,
+            })
+
         return {
             "trailing_pe": round(trailing_pe, 2) if trailing_pe is not None else None,
             "price_to_book": round(price_to_book, 2) if price_to_book is not None else None,
@@ -730,6 +748,7 @@ class YahooFinanceClient:
             "rev_cagr_3y_pct": round(rev_cagr_3y, 2) if rev_cagr_3y is not None else None,
             "eps_cagr_3y_pct": round(eps_cagr_3y, 2) if eps_cagr_3y is not None else None,
             "share_count_cagr_pct": round(share_cagr, 2) if share_cagr is not None else None,
+            "annual_financials": annual_financials,
         }
 
     @staticmethod
@@ -913,6 +932,7 @@ class YahooFinanceClient:
             "rev_cagr_3y_pct",
             "eps_cagr_3y_pct",
             "share_count_cagr_pct",
+            "annual_financials",
         }
         all_keys = set(qs.keys()) | set(ts.keys()) | set(scr.keys())
         for key in all_keys:

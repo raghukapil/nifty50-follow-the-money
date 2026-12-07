@@ -643,3 +643,199 @@ def compute_technical_summary(
         "range_pos_52w_pct": range_pos_52w_pct,
         "risk_reward": risk_reward,
     }
+
+
+def compute_smc_snapshot(
+    active_candles: List[Dict[str, Any]],
+    daily_candles: List[Dict[str, Any]],
+    intraday_candles: Optional[List[Dict[str, Any]]] = None,
+) -> Dict[str, Any]:
+    """Compute lightweight Smart Money Concepts (OB, FVG, BOS/CHoCH, PDH/PDL, OR, VWAP, Buyers %)."""
+    ordered = sorted(
+        [b for b in active_candles if b.get("time") is not None],
+        key=lambda b: int(b["time"]),
+    )
+    daily = normalize_daily_candles(daily_candles) if daily_candles else []
+
+    pdh: Optional[float] = None
+    pdl: Optional[float] = None
+    if len(daily) >= 2:
+        prev_day = daily[-2]
+        pdh = round(float(prev_day["high"]), 2)
+        pdl = round(float(prev_day["low"]), 2)
+
+    or_hi: Optional[float] = None
+    or_lo: Optional[float] = None
+    swept: List[str] = []
+    vwap_series: List[Dict[str, Any]] = []
+    vwap_latest: Optional[float] = None
+    buyers_pct: Optional[float] = None
+
+    day_bars = intraday_candles if intraday_candles else []
+    if day_bars:
+        day_sorted = sorted(day_bars, key=lambda b: int(b["time"]))
+        first_bars = day_sorted[: min(3, len(day_sorted))]
+        or_hi = round(max(float(b["high"]) for b in first_bars), 2)
+        or_lo = round(min(float(b["low"]) for b in first_bars), 2)
+
+        cum_pv = 0.0
+        cum_v = 0.0
+        up_vol = 0.0
+        tot_vol = 0.0
+        for b in day_sorted:
+            hi = float(b["high"])
+            lo = float(b["low"])
+            cl = float(b["close"])
+            op = float(b["open"])
+            vol = max(float(b.get("volume") or 0.0), 0.0)
+            tp = (hi + lo + cl) / 3.0
+            if vol > 0:
+                cum_pv += tp * vol
+                cum_v += vol
+                tot_vol += vol
+                if cl >= op:
+                    up_vol += vol
+            if cum_v > 0:
+                vwap_val = round(cum_pv / cum_v, 2)
+                vwap_series.append({"time": int(b["time"]), "value": vwap_val})
+        if vwap_series:
+            vwap_latest = vwap_series[-1]["value"]
+        if tot_vol > 0:
+            buyers_pct = round((up_vol / tot_vol) * 100.0, 1)
+
+        day_hi = max(float(b["high"]) for b in day_sorted)
+        day_lo = min(float(b["low"]) for b in day_sorted)
+        if pdh is not None and day_hi >= pdh:
+            swept.append("PDH")
+        if pdl is not None and day_lo <= pdl:
+            swept.append("PDL")
+    elif daily:
+        last_d = daily[-1]
+        if pdh is not None and float(last_d["high"]) >= pdh:
+            swept.append("PDH")
+        if pdl is not None and float(last_d["low"]) <= pdl:
+            swept.append("PDL")
+
+    order_blocks: List[Dict[str, Any]] = []
+    fvgs: List[Dict[str, Any]] = []
+    structure_events: List[Dict[str, Any]] = []
+
+    if len(ordered) >= 15:
+        cur_price = float(ordered[-1]["close"])
+        atr_val = max(_compute_atr(ordered[-30:], 14), cur_price * 0.005)
+        recent = ordered[-90:]
+
+        # Fair Value Gaps (3-bar imbalance)
+        for i in range(2, len(recent)):
+            b0, b1, b2 = recent[i - 2], recent[i - 1], recent[i]
+            h0, l0 = float(b0["high"]), float(b0["low"])
+            h2, l2 = float(b2["high"]), float(b2["low"])
+            if l2 > h0 and (l2 - h0) >= 0.15 * atr_val:
+                filled = any(float(x["low"]) <= h0 for x in recent[i + 1 :])
+                if not filled:
+                    mid = (l2 + h0) * 0.5
+                    dist_pct = round(((mid / cur_price) - 1.0) * 100.0, 2) if cur_price > 0 else 0.0
+                    fvgs.append({
+                        "dir": 1,
+                        "time": int(b1["time"]),
+                        "lo": round(h0, 2),
+                        "hi": round(l2, 2),
+                        "status": "open",
+                        "dist_pct": dist_pct,
+                    })
+            elif h2 < l0 and (l0 - h2) >= 0.15 * atr_val:
+                filled = any(float(x["high"]) >= l0 for x in recent[i + 1 :])
+                if not filled:
+                    mid = (l0 + h2) * 0.5
+                    dist_pct = round(((mid / cur_price) - 1.0) * 100.0, 2) if cur_price > 0 else 0.0
+                    fvgs.append({
+                        "dir": -1,
+                        "time": int(b1["time"]),
+                        "lo": round(h2, 2),
+                        "hi": round(l0, 2),
+                        "status": "open",
+                        "dist_pct": dist_pct,
+                    })
+
+        # Order Blocks (opposite candle right before impulse > 1.2*ATR)
+        for i in range(1, len(recent) - 1):
+            prev_b, imp_b = recent[i - 1], recent[i]
+            p_o, p_c = float(prev_b["open"]), float(prev_b["close"])
+            p_h, p_l = float(prev_b["high"]), float(prev_b["low"])
+            imp_body = float(imp_b["close"]) - float(imp_b["open"])
+            if p_c < p_o and imp_body >= 1.15 * atr_val and float(imp_b["close"]) > p_h:
+                broken = any(float(x["close"]) < p_l for x in recent[i + 1 :])
+                if not broken:
+                    tested = any(float(x["low"]) <= p_h for x in recent[i + 1 :])
+                    mid = (p_h + p_l) * 0.5
+                    order_blocks.append({
+                        "dir": 1,
+                        "time": int(prev_b["time"]),
+                        "lo": round(p_l, 2),
+                        "hi": round(p_h, 2),
+                        "tested": tested,
+                        "dist_pct": round(((mid / cur_price) - 1.0) * 100.0, 2) if cur_price > 0 else 0.0,
+                    })
+            elif p_c > p_o and (-imp_body) >= 1.15 * atr_val and float(imp_b["close"]) < p_l:
+                broken = any(float(x["close"]) > p_h for x in recent[i + 1 :])
+                if not broken:
+                    tested = any(float(x["high"]) >= p_l for x in recent[i + 1 :])
+                    mid = (p_h + p_l) * 0.5
+                    order_blocks.append({
+                        "dir": -1,
+                        "time": int(prev_b["time"]),
+                        "lo": round(p_l, 2),
+                        "hi": round(p_h, 2),
+                        "tested": tested,
+                        "dist_pct": round(((mid / cur_price) - 1.0) * 100.0, 2) if cur_price > 0 else 0.0,
+                    })
+
+        # Swing BOS / CHoCH structure breaks
+        swing_hi = max(float(b["high"]) for b in recent[:10])
+        swing_lo = min(float(b["low"]) for b in recent[:10])
+        trend_dir = 0
+        for i in range(10, len(recent)):
+            bar = recent[i]
+            cl = float(bar["close"])
+            if cl > swing_hi:
+                ev_type = "CHoCH" if trend_dir == -1 else "BOS"
+                trend_dir = 1
+                structure_events.append({
+                    "time": int(bar["time"]),
+                    "type": ev_type,
+                    "dir": "bull",
+                    "level": round(swing_hi, 2),
+                })
+                swing_hi = float(bar["high"])
+                swing_lo = min(float(b["low"]) for b in recent[max(0, i - 6) : i + 1])
+            elif cl < swing_lo:
+                ev_type = "CHoCH" if trend_dir == 1 else "BOS"
+                trend_dir = -1
+                structure_events.append({
+                    "time": int(bar["time"]),
+                    "type": ev_type,
+                    "dir": "bear",
+                    "level": round(swing_lo, 2),
+                })
+                swing_lo = float(bar["low"])
+                swing_hi = max(float(b["high"]) for b in recent[max(0, i - 6) : i + 1])
+
+    order_blocks.sort(key=lambda z: abs(z["dist_pct"]))
+    fvgs.sort(key=lambda z: abs(z["dist_pct"]))
+
+    return {
+        "order_blocks": order_blocks[:4],
+        "fvgs": fvgs[:4],
+        "structure_events": structure_events[-8:],
+        "last_structure": structure_events[-1] if structure_events else None,
+        "liquidity": {
+            "pdh": pdh,
+            "pdl": pdl,
+            "or_hi": or_hi,
+            "or_lo": or_lo,
+            "swept": swept,
+        },
+        "vwap_series": vwap_series,
+        "vwap_latest": vwap_latest,
+        "buyers_pct": buyers_pct,
+    }
