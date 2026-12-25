@@ -4,6 +4,10 @@ import { formatCr, formatPct, formatPrice } from "../utils/format";
 
 interface FlowFieldProps {
   indexLabel: string;
+  /** Market-wide net flow from the backend (breadth.net_flow_cr, all stocks).
+   * The index node must show this single source of truth — NOT the sum of
+   * the <=12 stocks drawn on the canvas, which understates the total. */
+  indexNetFlowCr: number;
   sectors: SectorFlow[];
   stocks: StockFlow[];
   focusSector: string | null;
@@ -115,6 +119,7 @@ function isLightMode(lightMq: MediaQueryList): boolean {
 
 export default function FlowField({
   indexLabel,
+  indexNetFlowCr,
   sectors,
   stocks,
   focusSector,
@@ -167,6 +172,7 @@ export default function FlowField({
 
   const stateRef = useRef({
     indexLabel,
+    indexNetFlowCr,
     sectors: canvasSectors,
     stocks: canvasStocks,
     focusSector,
@@ -209,6 +215,7 @@ export default function FlowField({
     });
 
     st.indexLabel = indexLabel;
+    st.indexNetFlowCr = indexNetFlowCr;
     st.sectors = canvasSectors;
     st.stocks = canvasStocks;
     st.focusSector = focusSector;
@@ -216,7 +223,7 @@ export default function FlowField({
     st.isPaused = isPaused;
     st.tgt = canvasStocks.map((s) => s.est_flow_cr);
     st.cur = canvasStocks.map((s) => prevBySym.get(s.symbol) ?? 0);
-  }, [indexLabel, canvasSectors, canvasStocks, focusSector, selectedSymbol, isPaused]);
+  }, [indexLabel, indexNetFlowCr, canvasSectors, canvasStocks, focusSector, selectedSymbol, isPaused]);
 
   // Reset easing on replay
   useEffect(() => {
@@ -535,7 +542,10 @@ export default function FlowField({
         const selIdx = st.selectedSymbol
           ? stks.findIndex((d) => d.symbol === st.selectedSymbol)
           : -1;
-        const net = st.cur.reduce((a, b) => a + b, 0);
+        // Index-node total = backend breadth.net_flow_cr (ALL stocks).
+        // The animated per-stock values (st.cur) drive edge widths only;
+        // summing the <=12 drawn stocks here used to understate the total.
+        const net = st.indexNetFlowCr;
         const idxCol = net >= 0 ? C.inCol : C.outCol;
 
         for (const e of edges) {

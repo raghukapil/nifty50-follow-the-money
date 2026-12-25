@@ -710,6 +710,10 @@ def test_yahoo_timeseries_and_screener_parsers():
     assert ts_parsed["fcf_positive_years"] == 2
     assert ts_parsed["fcf_total_years"] == 3
     assert ts_parsed["net_debt_to_ebitda"] == 1.0
+    # Cash: latest annual balance-sheet figure (80 raw INR -> 0.0 Cr at this toy scale),
+    # dated so the UI can show which statement it came from.
+    assert ts_parsed["cash_cr"] == 0.0
+    assert ts_parsed["cash_as_of"] == "2026-03-31"
     assert ts_parsed["rev_growth_pct"] == 10.0
     assert ts_parsed["rev_cagr_3y_pct"] == 10.0
     assert ts_parsed["eps_cagr_3y_pct"] == 20.0
@@ -879,6 +883,66 @@ def test_fundamentals_cache_does_not_cache_none():
         main.fundamentals_cache.pop("RELIANCE", None)
 
 
+def test_cash_definition_prefers_annual_balance_sheet():
+    """One cash definition: dated annual balance-sheet cash wins over
+    Yahoo's current totalCash; the fallback is used only when the annual
+    figure is absent. (Regression: two different cash numbers were shown.)"""
+    import asyncio
+
+    async def _run():
+        client = YahooFinanceClient()
+
+        async def _ok_qs(_ticker: str):
+            return {"cash_cr": 1820.0, "trailing_pe": 20.0}
+
+        async def _ok_ts(_ticker: str):
+            return {"cash_cr": 3050.0, "cash_as_of": "2026-03-31", "roce_pct": 20.0}
+
+        async def _fail_scr(_symbol: str):
+            return None
+
+        client._fetch_quote_summary = _ok_qs
+        client._fetch_timeseries_fundamentals = _ok_ts
+        client._fetch_screener_fundamentals = _fail_scr
+        try:
+            merged = await client.fetch_stock_fundamentals("DIVISLAB")
+        finally:
+            await client.close()
+        return merged
+
+    merged = asyncio.run(_run())
+    assert merged is not None
+    assert merged["cash_cr"] == 3050.0
+    assert merged["cash_as_of"] == "2026-03-31"
+    assert merged["cash_source"] == "Latest annual balance sheet"
+
+    async def _run_fallback():
+        client = YahooFinanceClient()
+
+        async def _ok_qs(_ticker: str):
+            return {"cash_cr": 1820.0, "trailing_pe": 20.0}
+
+        async def _no_ts(_ticker: str):
+            return {"roce_pct": 20.0}
+
+        async def _fail_scr(_symbol: str):
+            return None
+
+        client._fetch_quote_summary = _ok_qs
+        client._fetch_timeseries_fundamentals = _no_ts
+        client._fetch_screener_fundamentals = _fail_scr
+        try:
+            merged = await client.fetch_stock_fundamentals("DIVISLAB")
+        finally:
+            await client.close()
+        return merged
+
+    merged = asyncio.run(_run_fallback())
+    assert merged is not None
+    assert merged["cash_cr"] == 1820.0
+    assert merged["cash_source"] == "Yahoo totalCash (current)"
+
+
 def test_deals_summary_and_insider_sast_integration():
     res = build_stock_analysis(
         symbol="TCS",
@@ -910,6 +974,78 @@ def test_deals_summary_and_insider_sast_integration():
     assert any(r["key"] == "deals_activity" for r in res["tabs"]["flow_technicals"])
 
 
+def test_matched_transfer_pair_excluded_from_deal_flow():
+    """The Valiant-style matched block pair must not inflate gross buy/sell."""
+    res = build_stock_analysis(
+        symbol="DIVISLAB",
+        stock_snapshot=_base_stock("DIVISLAB", "PHARMA", 12905.0, mfm=0.2),
+        technical_summary=_base_tech(),
+        support_zones=[{"label": "S1", "low": 12650.0, "high": 12800.0, "strength": 3}],
+        resistance_zones=[{"label": "R1", "low": 13060.0, "high": 13100.0, "strength": 2}],
+        fundamentals=_strong_fundamentals(12905.0),
+        nse_info={"delivery_pct": 55.0, "governance_alerts": []},
+        symbol_deals={
+            "bulk_deals": [],
+            "block_deals": [
+                {"kind": "BLOCK", "symbol": "DIVISLAB", "date": "2026-12-24", "client": "VALIANT CAPITAL MASTER FUND L P", "side": "BUY", "quantity": 68025, "price": 12888.0, "value_cr": 87.67},
+                {"kind": "BLOCK", "symbol": "DIVISLAB", "date": "2026-12-24", "client": "VALIANT MAURITIUS PARTNERS LIMITED", "side": "SELL", "quantity": 68025, "price": 12888.0, "value_cr": 87.67},
+            ],
+            "insider_deals": [],
+            "sast_deals": [],
+        },
+    )
+    ds = res["deals_summary"]
+    assert ds["transfer_count"] == 2
+    assert ds["transfer_value_cr"] == 175.34
+    assert ds["net_buy_cr"] == 0.0
+    assert ds["net_sell_cr"] == 0.0
+    assert ds["net_value_cr"] == 0.0
+    assert all(d.get("is_transfer") for d in res["block_deals"])
+
+
+def test_balance_sheet_shows_single_cash_definition():
+    """One cash number, labelled with its source/as-of — never two."""
+    fund = _strong_fundamentals(4000.0)
+    fund["cash_cr"] = 3050.0
+    fund["cash_as_of"] = "2026-03-31"
+    fund["cash_source"] = "Latest annual balance sheet"
+    res = build_stock_analysis(
+        symbol="TCS",
+        stock_snapshot=_base_stock("TCS", "IT", 4000.0, mfm=0.5),
+        technical_summary=_base_tech(),
+        support_zones=[{"label": "S1", "low": 3880.0, "high": 3940.0, "strength": 3}],
+        resistance_zones=[],
+        fundamentals=fund,
+        nse_info={"delivery_pct": 58.0, "pledge_pct": 0.0, "governance_alerts": []},
+    )
+    cash_rows = [r for r in res["tabs"]["balance_sheet"] if r["key"] == "cash_equivalents"]
+    assert len(cash_rows) == 1
+    assert "3,050" in cash_rows[0]["value"]
+    assert "2026-03-31" in cash_rows[0]["value"]
+    assert "Latest annual balance sheet" in (cash_rows[0].get("note") or "")
+
+
+def test_playbook_position_size_is_consistent():
+    """Position value (deployed) and capital at risk (loss at stop) are
+    different numbers and must satisfy the sizing identities."""
+    res = build_stock_analysis(
+        symbol="TCS",
+        stock_snapshot=_base_stock("TCS", "IT", 4000.0, mfm=0.5),
+        technical_summary=_base_tech(),
+        support_zones=[{"label": "S1", "low": 3880.0, "high": 3940.0, "strength": 3}],
+        resistance_zones=[{"label": "R1", "low": 4180.0, "high": 4240.0, "strength": 2}],
+        fundamentals=_strong_fundamentals(4000.0),
+        nse_info={"delivery_pct": 58.0, "pledge_pct": 0.0, "governance_alerts": []},
+    )
+    ps = res["playbook"]["position_size"]
+    assert ps is not None
+    assert ps["qty"] > 0
+    assert ps["capital_at_risk"] <= ps["risk_budget"]
+    assert ps["position_value"] + ps["cash_remaining"] == ps["capital"]
+    assert ps["entry"] == res["playbook"]["target_r1"]
+    assert ps["stop"] == res["playbook"]["hard_stop"]
+
+
 if __name__ == "__main__":
     test_invest_verdict()
     test_hold_and_average_verdict()
@@ -924,6 +1060,10 @@ if __name__ == "__main__":
     test_yahoo_quote_summary_eps_trend_and_zero_placeholder()
     test_yahoo_timeseries_and_screener_parsers()
     test_fetch_stock_fundamentals_fallback_merge()
+    test_cash_definition_prefers_annual_balance_sheet()
     test_fundamentals_cache_does_not_cache_none()
     test_deals_summary_and_insider_sast_integration()
+    test_matched_transfer_pair_excluded_from_deal_flow()
+    test_balance_sheet_shows_single_cash_definition()
+    test_playbook_position_size_is_consistent()
     print("ALL STOCK ADVISOR TESTS PASSED")

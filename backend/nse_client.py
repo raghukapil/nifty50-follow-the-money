@@ -328,6 +328,50 @@ def dedupe_deals(deals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
     unique.sort(key=lambda d: str(d.get("date") or d.get("tradeDate") or ""), reverse=True)
     return unique
 
+
+def mark_transfer_pairs(deals: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Flag matched buy/sell pairs as inter-fund transfers, not net flow.
+
+    A bulk/block deal pair is a transfer when the same symbol, kind and
+    trade date has a BUY and a SELL for the *same quantity at the same
+    price* (e.g. one Valiant entity buying exactly what another Valiant
+    entity sold). The shares only changed hands between related entities,
+    so the pair adds no net institutional buying or selling. Both legs are
+    kept visible but marked ``is_transfer=True`` so flow sums can exclude
+    them; ``transfer_note`` explains why on the UI.
+    """
+    groups: Dict[Tuple[Any, ...], List[Dict[str, Any]]] = {}
+    for item in deals:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("kind") or "BULK").upper()
+        sym = str(item.get("symbol") or "").upper()
+        date_str = str(item.get("date") or item.get("tradeDate") or "")
+        try:
+            qty_k = int(float(str(item.get("quantity") or item.get("qty") or 0).replace(",", "")))
+        except (TypeError, ValueError):
+            qty_k = 0
+        try:
+            px_k = round(float(str(item.get("price") or item.get("tradePrice") or 0).replace(",", "")), 2)
+        except (TypeError, ValueError):
+            px_k = 0.0
+        if not sym or not date_str or qty_k <= 0 or px_k <= 0:
+            continue
+        groups.setdefault((kind, sym, date_str, qty_k, px_k), []).append(item)
+
+    for members in groups.values():
+        buys = [d for d in members if str(d.get("side") or "").upper() == "BUY"]
+        sells = [d for d in members if str(d.get("side") or "").upper() == "SELL"]
+        for buy, sell in zip(buys, sells):
+            for leg in (buy, sell):
+                leg["is_transfer"] = True
+                leg["transfer_note"] = (
+                    "Matched buy/sell pair (same qty & price, same day) — "
+                    "likely an inter-fund transfer, not net buying/selling."
+                )
+    return deals
+
+
 def format_nse_error(exc: Exception) -> str:
     """Return a concise user-facing NSE error message without raw httpx docs links."""
     if isinstance(exc, httpx.HTTPStatusError):

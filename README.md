@@ -23,9 +23,30 @@ npm run dev
 ```
 Or open `preview-standalone.html` directly in your browser and use **Import JSON** to paste any output from `GET /api/snapshot`.
 
+## Methodology
+
+See [METHODOLOGY.md](METHODOLOGY.md) for the full documented approach:
+the money-flow proxy formula, the 0–100 score pillars and weights,
+INVEST / HOLD / SELL verdict thresholds, fair-value rules, swing setups
+and exits, the cost model, and the backtest — including its limits.
+
+```bash
+cd backend
+python backtest.py --symbols RELIANCE TCS INFY   # or: --index NIFTY50
+```
+
+**Not investment advice.** This is a screening and research tool. The
+flow numbers are estimates, not exchange-reported net buying or selling,
+and the scores and verdicts have not been validated as predictors of
+future returns.
+
 ## Data notes
 
-- For live NSE snapshots, the index percentage uses NSE's reported `pChange`. When Yahoo Finance is the fallback, the percentage is calculated from that provider's price and previous close. The app displays the source and the percentage method beside the index quote so comparisons use the same source and timeframe.
+- Day-change percentages are derived from the displayed price /
+  previous-close pair, so the rupee change and the percentage can never
+  disagree in sign. The provider's `pChange` is used only when no usable
+  previous close is supplied. The app displays the quote source beside
+  the index quote so comparisons use the same source and timeframe.
 - Historical range percentages use the first daily close returned for the selected Yahoo Finance range as the baseline.
 - Stock and sector “pressure” is an estimate based on traded value and the close's position inside the high–low range. It is not exchange-reported net buying or selling.
 - Stock popups show an in-app candlestick chart using TradingView Lightweight Charts with 5-minute Yahoo Finance candles. The chart source is labeled separately from the app's live quote source.

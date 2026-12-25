@@ -59,12 +59,30 @@ def _normalize_industry(industry: Any) -> Optional[str]:
     return cleaned[:24]
 
 
+def _dedupe_raw_stocks(raw_stocks: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+    """Drop duplicate rows for the same symbol (upstream feeds occasionally
+    return a constituent twice with different quotes). The last row wins:
+    it is the freshest quote for that symbol. The index row is deduped too.
+    """
+    by_symbol: Dict[str, Dict[str, Any]] = {}
+    order: List[str] = []
+    for item in raw_stocks:
+        sym = str(item.get("symbol", "")).upper().strip()
+        if not sym:
+            continue
+        if sym not in by_symbol:
+            order.append(sym)
+        by_symbol[sym] = item
+    return [by_symbol[sym] for sym in order]
+
+
 def compute_stock_flow(raw: Dict[str, Any], sector_map: Optional[Dict[str, str]] = None) -> Dict[str, Any]:
     """Compute intraday Money Flow Multiplier and signed estimated flow (INR Cr)."""
     mapping = sector_map if sector_map is not None else SECTOR_MAP
     symbol = str(raw.get("symbol", "")).upper().strip()
     price = float(raw.get("price") or raw.get("lastPrice") or 0.0)
-    prev_close = float(raw.get("prev_close") or raw.get("previousClose") or price)
+    prev_close_raw = raw.get("prev_close") if raw.get("prev_close") is not None else raw.get("previousClose")
+    prev_close = float(prev_close_raw) if prev_close_raw else price
     day_low = float(raw.get("day_low") or raw.get("dayLow") or price)
     day_high = float(raw.get("day_high") or raw.get("dayHigh") or price)
     volume = float(raw.get("volume") or raw.get("totalTradedVolume") or 0.0)
@@ -73,13 +91,21 @@ def compute_stock_flow(raw: Dict[str, Any], sector_map: Optional[Dict[str, str]]
     raw_val = raw.get("totalTradedValue")
     traded_value_cr = float(raw_val) / 1e7 if raw_val else (price * volume) / 1e7
 
-    change_pct = float(
-        raw.get("change_pct")
-        if raw.get("change_pct") is not None
-        else raw.get("pChange")
-        if raw.get("pChange") is not None
-        else (((price - prev_close) / prev_close) * 100.0 if prev_close else 0.0)
-    )
+    # Single source of truth for the day change: derive it from the same
+    # price / prev_close pair the UI shows, so the displayed rupee change
+    # and the displayed % can never disagree in sign. The provider's
+    # pChange is only a fallback when no usable prev_close is present
+    # (it can be computed against a different close than the one shown).
+    if prev_close_raw:
+        change_pct = ((price - prev_close) / prev_close) * 100.0
+    else:
+        change_pct = float(
+            raw.get("change_pct")
+            if raw.get("change_pct") is not None
+            else raw.get("pChange")
+            if raw.get("pChange") is not None
+            else 0.0
+        )
 
     span = max(day_high - day_low, 0.01)
     mfm = ((price - day_low) - (day_high - price)) / span
@@ -123,7 +149,14 @@ def build_flow_snapshot(
     index_label: str = "NIFTY 50",
     sector_map: Optional[Dict[str, str]] = None,
 ) -> Dict[str, Any]:
-    """Build complete market -> sectors -> stocks payload for WebSocket broadcast."""
+    """Build complete market -> sectors -> stocks payload for WebSocket broadcast.
+
+    Totals reconcile by construction: ``breadth.net_flow_cr`` is the sum of
+    the (deduplicated) stock flows, and each sector's ``net_flow_cr`` is the
+    sum of its own stocks, so the header total, the sector totals and the
+    stock list always add up to the same number.
+    """
+    raw_stocks = _dedupe_raw_stocks(raw_stocks)
     upper_index_syms = {s.upper() for s in index_symbols}
     index_row = next(
         (item for item in raw_stocks if str(item.get("symbol", "")).upper() in upper_index_syms),
@@ -132,26 +165,34 @@ def build_flow_snapshot(
     index_info = None
     if index_row:
         idx_price = float(index_row.get("price") or index_row.get("lastPrice") or 0.0)
-        idx_prev = float(index_row.get("prev_close") or index_row.get("previousClose") or idx_price)
+        idx_prev_raw = index_row.get("prev_close") if index_row.get("prev_close") is not None else index_row.get("previousClose")
+        idx_prev = float(idx_prev_raw) if idx_prev_raw else idx_price
         idx_change = (
             float(index_row.get("change"))
             if index_row.get("change") is not None
             else (idx_price - idx_prev)
         )
-        idx_pct = (
-            float(index_row.get("change_pct"))
-            if index_row.get("change_pct") is not None
-            else float(index_row.get("pChange"))
-            if index_row.get("pChange") is not None
-            else (((idx_price - idx_prev) / idx_prev) * 100.0 if idx_prev else 0.0)
-        )
+        # Same rule as compute_stock_flow: derive % from the displayed
+        # price / prev_close pair; provider pChange only if no prev close.
+        if idx_prev_raw:
+            idx_pct = ((idx_price - idx_prev) / idx_prev) * 100.0
+            idx_pct_source = "derived from price and previous close"
+        else:
+            idx_pct = (
+                float(index_row.get("change_pct"))
+                if index_row.get("change_pct") is not None
+                else float(index_row.get("pChange"))
+                if index_row.get("pChange") is not None
+                else 0.0
+            )
+            idx_pct_source = "provider"
         index_info = {
             "symbol": index_label,
             "price": round(idx_price, 2),
             "prev_close": round(idx_prev, 2),
             "change": round(idx_change, 2),
             "change_pct": round(idx_pct, 2),
-            "change_pct_source": "provider",
+            "change_pct_source": idx_pct_source,
         }
 
     stocks = [

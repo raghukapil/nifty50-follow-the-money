@@ -260,6 +260,49 @@ def test_refresh_institutional_data_cooldown_and_force_retry():
     asyncio.run(_run())
 
 
+def _valiant_pair():
+    """The 24 Dec 2026 DIVISLAB block pair: one Valiant entity bought
+    exactly what another Valiant entity sold — same qty, price and day."""
+    buy = nse_client.normalize_deal_record(
+        {"clientName": "VALIANT CAPITAL MASTER FUND L P", "buySell": "BUY",
+         "quantity": 68025, "tradePrice": 12888, "tradeDate": "2026-12-24"},
+        kind="BLOCK", symbol="DIVISLAB")
+    sell = nse_client.normalize_deal_record(
+        {"clientName": "VALIANT MAURITIUS PARTNERS LIMITED", "buySell": "SELL",
+         "quantity": 68025, "tradePrice": 12888, "tradeDate": "2026-12-24"},
+        kind="BLOCK", symbol="DIVISLAB")
+    assert buy is not None and sell is not None
+    return buy, sell
+
+
+def test_matched_block_pair_flagged_as_transfer():
+    buy, sell = _valiant_pair()
+    marked = nse_client.mark_transfer_pairs(nse_client.dedupe_deals([buy, sell]))
+    assert len(marked) == 2
+    assert all(d.get("is_transfer") is True for d in marked)
+    assert all(d.get("transfer_note") for d in marked)
+
+
+def test_unmatched_deals_not_flagged():
+    buy, sell = _valiant_pair()
+    other = nse_client.normalize_deal_record(
+        {"clientName": "Some Other Fund", "buySell": "BUY",
+         "quantity": 10000, "tradePrice": 12888, "tradeDate": "2026-12-24"},
+        kind="BLOCK", symbol="DIVISLAB")
+    marked = nse_client.mark_transfer_pairs(nse_client.dedupe_deals([buy, sell, other]))
+    by_client = {d["client"]: d for d in marked}
+    assert by_client["VALIANT CAPITAL MASTER FUND L P"]["is_transfer"] is True
+    assert by_client["VALIANT MAURITIUS PARTNERS LIMITED"]["is_transfer"] is True
+    assert by_client["Some Other Fund"].get("is_transfer") is not True
+
+
+def test_same_qty_different_price_not_a_transfer():
+    buy, sell = _valiant_pair()
+    sell["price"] = 12900.0  # different price => not a matched pair
+    marked = nse_client.mark_transfer_pairs([buy, sell])
+    assert all(d.get("is_transfer") is not True for d in marked)
+
+
 def test_deal_normalization_dedupe_and_persistence():
     norm_bulk = nse_client.normalize_deal_record(
         {

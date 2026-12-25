@@ -18,7 +18,7 @@ from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel, Field
 
 from flow_engine import INDICES_CONFIG, SECTOR_MAP, build_flow_snapshot
-from nse_client import NSEClient, dedupe_deals, format_nse_error, normalize_deal_record
+from nse_client import NSEClient, dedupe_deals, format_nse_error, mark_transfer_pairs, normalize_deal_record
 from stock_advisor import build_stock_analysis
 from swing_engine import trades_for_symbol
 from technicals import (
@@ -293,8 +293,11 @@ def _build_index_snapshot(
     )
     snap["source"] = snap_source
     if snap.get("index"):
+        # change_pct is derived from the displayed price / previous-close
+        # pair (see flow_engine); the source label only says where the
+        # underlying quote came from.
         snap["index"]["change_pct_source"] = (
-            "NSE reported pChange"
+            "NSE quote; % derived from price and previous close"
             if snap_source == "NSE"
             else "Calculated from provider price and previous close"
         )
@@ -998,8 +1001,8 @@ async def _get_cached_symbol_deals(symbol: str, force: bool = False) -> Dict[str
 
     payload = {
         "symbol": sym,
-        "bulk_deals": dedupe_deals([*live_bulk, *hist_bulk, *saved_bulk]),
-        "block_deals": dedupe_deals([*live_block, *hist_block, *saved_block]),
+        "bulk_deals": mark_transfer_pairs(dedupe_deals([*live_bulk, *hist_bulk, *saved_bulk])),
+        "block_deals": mark_transfer_pairs(dedupe_deals([*live_block, *hist_block, *saved_block])),
         "insider_deals": dedupe_deals(corp_deals.get("insider_deals") or []),
         "sast_deals": dedupe_deals(corp_deals.get("sast_deals") or []),
         "updated_at_ist": datetime.now(IST).isoformat(timespec="seconds"),
