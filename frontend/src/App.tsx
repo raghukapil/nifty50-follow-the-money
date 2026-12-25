@@ -1,6 +1,7 @@
 import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { FiiDiiFlowChart, SectorAnalyticsChart } from "./components/AnalyticsCharts";
 import FlowField from "./components/FlowField";
+import KeyPoints from "./components/KeyPoints";
 import StockDrawer from "./components/StockDrawer";
 import SwingSuggestions from "./components/SwingSuggestions";
 import { FlowSnapshot, IndexKey, IndexMeta, InstitutionalSummary, StockFlow, SwingSuggestionsResponse } from "./types";
@@ -979,7 +980,7 @@ export default function App() {
             <div>
               <div className="hero-eyebrow">NSE Institutional &amp; Constituent Money-Flow Terminal</div>
               <h1 className="hero-title">
-                Positive pressure is highest in {topSectorLabel}{" "}
+                Positive pressure is highest in <mark className="key-mark">{topSectorLabel}</mark>{" "}
                 <span>{activeTimeframeLabel.toLowerCase()}</span>
               </h1>
               <p className="hero-sub">
@@ -1007,6 +1008,17 @@ export default function App() {
             </div>
           </section>
 
+          <KeyPoints
+            netFlow={netFlow}
+            buyCount={buyCount}
+            sellCount={sellCount}
+            regime={suggestions?.regime ?? null}
+            topSuggestion={suggestions?.suggestions?.[0] ?? null}
+            fiiNet={railFiiNet}
+            diiNet={railDiiNet}
+            instDays={railPulseDays}
+          />
+
           {/* 12-Col Bento Grid */}
           <div className="bento-grid">
             {/* 3-Card Glass KPI Row (4 + 4 + 4) */}
@@ -1016,12 +1028,14 @@ export default function App() {
                 <span className="chip">{snapshot?.source || "waiting for source"}</span>
               </div>
               <div className="kpi-value">
-                {snapshot?.index
-                  ? snapshot.index.price.toLocaleString("en-IN", {
-                      minimumFractionDigits: 2,
-                      maximumFractionDigits: 2,
-                    })
-                  : "—"}
+                <span className="key-mark">
+                  {snapshot?.index
+                    ? snapshot.index.price.toLocaleString("en-IN", {
+                        minimumFractionDigits: 2,
+                        maximumFractionDigits: 2,
+                      })
+                    : "—"}
+                </span>
               </div>
               <div className="kpi-foot">
                 <span
@@ -1055,7 +1069,7 @@ export default function App() {
                 </span>
               </div>
               <div className={`kpi-value ${netFlow >= 0 ? "delta-pos" : "delta-neg"}`}>
-                {formatCr(netFlow)}
+                <span className="key-mark">{formatCr(netFlow)}</span>
               </div>
               <div className="kpi-foot">
                 <span>
@@ -1602,7 +1616,7 @@ export default function App() {
                           <div
                             className={`inst-kpi-val ${latestDayInst.fii_net >= 0 ? "delta-pos" : "delta-neg"}`}
                           >
-                            {formatCr(latestDayInst.fii_net)}
+                            <span className="key-mark">{formatCr(latestDayInst.fii_net)}</span>
                           </div>
                           <div style={{ fontSize: 11.5, color: "var(--mute)", marginTop: 4 }}>
                             Buy {fmtPlainCr(latestDayInst.fii_buy)} · Sell {fmtPlainCr(latestDayInst.fii_sell)}
@@ -1614,7 +1628,7 @@ export default function App() {
                           <div
                             className={`inst-kpi-val ${latestDayInst.dii_net >= 0 ? "delta-pos" : "delta-neg"}`}
                           >
-                            {formatCr(latestDayInst.dii_net)}
+                            <span className="key-mark">{formatCr(latestDayInst.dii_net)}</span>
                           </div>
                           <div style={{ fontSize: 11.5, color: "var(--mute)", marginTop: 4 }}>
                             Buy {fmtPlainCr(latestDayInst.dii_buy)} · Sell {fmtPlainCr(latestDayInst.dii_sell)}
@@ -1626,7 +1640,7 @@ export default function App() {
                           <div
                             className={`inst-kpi-val ${latestDayInst.total_net >= 0 ? "delta-pos" : "delta-neg"}`}
                           >
-                            {formatCr(latestDayInst.total_net)}
+                            <span className="key-mark">{formatCr(latestDayInst.total_net)}</span>
                           </div>
                           <div style={{ fontSize: 11.5, color: "var(--mute)", marginTop: 4 }}>
                             Buy {fmtPlainCr(latestDayInst.total_buy)} · Sell {fmtPlainCr(latestDayInst.total_sell)}
@@ -1641,7 +1655,7 @@ export default function App() {
                             <div
                               className={`inst-kpi-val ${instTotals.total_net >= 0 ? "delta-pos" : "delta-neg"}`}
                             >
-                              {formatCr(instTotals.total_net)}
+                              <span className="key-mark">{formatCr(instTotals.total_net)}</span>
                             </div>
                             <div style={{ fontSize: 11.5, color: "var(--mute)", marginTop: 4 }}>
                               Buy {fmtPlainCr(instTotals.total_buy)} · Sell {fmtPlainCr(instTotals.total_sell)}
