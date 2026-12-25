@@ -5,7 +5,8 @@ from __future__ import annotations
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
-from nse_client import dedupe_deals, normalize_deal_record
+from nse_client import dedupe_deals, mark_transfer_pairs, normalize_deal_record
+from position_size import DEFAULT_CAPITAL, DEFAULT_RISK_PCT, compute_position_size
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -576,6 +577,29 @@ def build_stock_analysis(
     )
     balance_sheet_rows = [
         _row(
+            "cash_equivalents",
+            "Cash & Equivalents",
+            # One cash number for the whole app (see METHODOLOGY.md): the
+            # dated annual balance-sheet figure when available, else Yahoo's
+            # current totalCash. The source/as-of is shown so it is never
+            # confused with a cash-flow-statement closing balance.
+            (
+                f"₹{fund.get('cash_cr'):,.0f} Cr"
+                + (f" · as of {fund.get('cash_as_of')}" if fund.get("cash_as_of") else "")
+                if fund.get("cash_cr") is not None
+                else "—"
+            ),
+            "Positive, covers ST debt",
+            "NEUTRAL",
+            "FETCH",
+            note=(
+                f"Source: {fund.get('cash_source')}. Cash-flow-statement closing "
+                "cash can differ — it is a different statement/period, not a second cash balance."
+                if fund.get("cash_source")
+                else None
+            ),
+        ),
+        _row(
             "solvency",
             "Asset Quality (GNPA/CRAR)" if is_bank else "Net Debt/EBITDA & ICR",
             "RBI Filing Needed" if is_bank else _pair_str(_fmt_num(net_debt_ebitda, "x"), _fmt_num(icr, "x"), sep=" · ", right_label="ICR "),
@@ -649,15 +673,20 @@ def build_stock_analysis(
         if norm
     ]
     sd = symbol_deals or {}
-    bulk_deals = dedupe_deals([*inst_bulk, *(sd.get("bulk_deals") or [])])
-    block_deals = dedupe_deals([*inst_block, *(sd.get("block_deals") or [])])
+    bulk_deals = mark_transfer_pairs(dedupe_deals([*inst_bulk, *(sd.get("bulk_deals") or [])]))
+    block_deals = mark_transfer_pairs(dedupe_deals([*inst_block, *(sd.get("block_deals") or [])]))
     insider_deals = dedupe_deals(sd.get("insider_deals") or [])
     sast_deals = dedupe_deals(sd.get("sast_deals") or [])
 
     all_symbol_deals = bulk_deals + block_deals + insider_deals + sast_deals
-    net_buy_cr = round(sum(float(d.get("value_cr") or 0.0) for d in all_symbol_deals if str(d.get("side") or "").upper() == "BUY"), 2)
-    net_sell_cr = round(sum(float(d.get("value_cr") or 0.0) for d in all_symbol_deals if str(d.get("side") or "").upper() == "SELL"), 2)
+    # Matched inter-fund transfer pairs are not net flow: exclude them from
+    # the buy/sell sums (they would otherwise inflate both sides equally).
+    flow_deals = [d for d in all_symbol_deals if not d.get("is_transfer")]
+    transfer_deals = [d for d in all_symbol_deals if d.get("is_transfer")]
+    net_buy_cr = round(sum(float(d.get("value_cr") or 0.0) for d in flow_deals if str(d.get("side") or "").upper() == "BUY"), 2)
+    net_sell_cr = round(sum(float(d.get("value_cr") or 0.0) for d in flow_deals if str(d.get("side") or "").upper() == "SELL"), 2)
     net_value_cr = round(net_buy_cr - net_sell_cr, 2)
+    transfer_value_cr = round(sum(float(d.get("value_cr") or 0.0) for d in transfer_deals), 2)
     insider_buy_qty = sum(int(d.get("quantity") or 0) for d in insider_deals + sast_deals if str(d.get("side") or "").upper() == "BUY")
     insider_sell_qty = sum(int(d.get("quantity") or 0) for d in insider_deals + sast_deals if str(d.get("side") or "").upper() == "SELL")
     promoter_activity = (
@@ -677,6 +706,8 @@ def build_stock_analysis(
         "net_buy_cr": net_buy_cr,
         "net_sell_cr": net_sell_cr,
         "net_value_cr": net_value_cr,
+        "transfer_count": len(transfer_deals),
+        "transfer_value_cr": transfer_value_cr,
         "latest_deal_date": max(dates) if dates else None,
         "promoter_activity": promoter_activity,
     }
@@ -1067,6 +1098,19 @@ def build_stock_analysis(
     target_fv_val: Optional[float] = round(float(fair_value), 2) if fair_value is not None else None
     rr_val: Optional[float] = round(float(rr), 2) if rr is not None else None
 
+    # --- Position sizing (example at the default 1% risk budget) ---
+    # Entry is the breakout trigger (R1 high); the stop is the ATR-based
+    # hard stop. See position_size.py: position value (cash deployed) and
+    # capital at risk (loss if stopped out) are different numbers and are
+    # labelled as such — do not merge them.
+    sizing_entry = target_r1_val if target_r1_val else (round(float(price), 2) if price > 0 else None)
+    sizing_entry_label = "Breakout trigger (R1)" if target_r1_val else "Current price"
+    position_size = (
+        compute_position_size(DEFAULT_CAPITAL, DEFAULT_RISK_PCT, sizing_entry, hard_stop)
+        if sizing_entry and hard_stop
+        else None
+    )
+
     playbook = {
         "entry_zone": entry_zone_str,
         "breakout_trigger": breakout_str,
@@ -1075,6 +1119,8 @@ def build_stock_analysis(
         "risk_reward": rr_val,
         "tranche_plan": "30% Core → 35% @ S1 → 35% @ S2",
         "portfolio_cap": "Max 8–10% single-stock cap",
+        "position_size": position_size,
+        "position_size_entry_label": sizing_entry_label,
         "averaging": {
             "eligible": avg_eligible,
             "passed_count": passed_count,

@@ -515,6 +515,12 @@ class YahooFinanceClient:
             "opm_delta_bps": opm_delta_bps,
             "fcf_yield_pct": fcf_yield,
             "free_cash_flow": fcf,
+            # Current totalCash (Yahoo financialData). This is a *different*
+            # figure from the annual balance-sheet cash below; the merged
+            # fundamentals keep exactly one of them — see
+            # fetch_stock_fundamentals — so the UI never shows two cash
+            # numbers for the same company.
+            "cash_cr": round(total_cash / 1e7, 2) if total_cash is not None else None,
             "cfo_to_pat": cfo_to_pat,
             "cfo_to_pat_3y": cfo_to_pat_3y,
             "fcf_positive_years": fcf_positive_years,
@@ -679,6 +685,12 @@ class YahooFinanceClient:
         # Leverage
         latest_debt = _latest("annualTotalDebt")
         latest_cash = _latest("annualCashAndCashEquivalents")
+        # Single cash definition for this source: latest annual balance-sheet
+        # Cash & Cash Equivalents, with its fiscal date. (Do not mix this
+        # with quoteSummary totalCash — that is a different, current figure
+        # and showing both is what produced two conflicting cash numbers.)
+        cash_dates = sorted((by_type.get("annualCashAndCashEquivalents") or {}).keys())
+        latest_cash_as_of = cash_dates[-1] if cash_dates and latest_cash is not None else None
         latest_ebitda = _latest("annualEBITDA")
         net_debt_to_ebitda = (
             round((latest_debt - (latest_cash or 0.0)) / latest_ebitda, 2)
@@ -738,6 +750,8 @@ class YahooFinanceClient:
             "opm_pct": opm_pct,
             "opm_delta_bps": opm_delta_bps,
             "free_cash_flow": latest_fcf,
+            "cash_cr": round(latest_cash / 1e7, 2) if latest_cash is not None else None,
+            "cash_as_of": latest_cash_as_of,
             "cfo_to_pat": cfo_to_pat,
             "cfo_to_pat_3y": cfo_to_pat_3y,
             "fcf_positive_years": fcf_positive_years,
@@ -953,6 +967,25 @@ class YahooFinanceClient:
                     if qs.get(key) is not None
                     else (ts.get(key) if ts.get(key) is not None else scr.get(key))
                 )
+
+        # One cash definition for the whole app. The dated annual
+        # balance-sheet Cash & Cash Equivalents (timeseries) wins; Yahoo's
+        # current totalCash is only a fallback when no annual figure
+        # exists. `cash_source` records which one was used, so a reader can
+        # tell why the number is what it is instead of seeing two different
+        # cash figures in different tabs.
+        if ts.get("cash_cr") is not None:
+            merged["cash_cr"] = ts["cash_cr"]
+            merged["cash_as_of"] = ts.get("cash_as_of")
+            merged["cash_source"] = "Latest annual balance sheet"
+        elif qs.get("cash_cr") is not None:
+            merged["cash_cr"] = qs["cash_cr"]
+            merged["cash_as_of"] = None
+            merged["cash_source"] = "Yahoo totalCash (current)"
+        else:
+            merged["cash_cr"] = None
+            merged["cash_as_of"] = None
+            merged["cash_source"] = None
 
         # Recompute FCF yield if FCF & market cap came from different sources (e.g. timeseries + Screener)
         fcf = merged.get("free_cash_flow")

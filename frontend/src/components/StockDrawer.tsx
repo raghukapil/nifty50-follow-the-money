@@ -830,6 +830,40 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
               </strong>
             </div>
             <div className="stock-info-row"><span>Tranche &amp; cap</span><strong>{analysis.playbook.tranche_plan} · {analysis.playbook.portfolio_cap}</strong></div>
+            {analysis.playbook.position_size && (
+              <>
+                <div className="stock-info-row">
+                  <span>Position size (example)</span>
+                  <strong>
+                    {analysis.playbook.position_size.qty} shares × {formatPrice(analysis.playbook.position_size.entry)}
+                  </strong>
+                </div>
+                <div className="stock-info-row">
+                  <span>Cash deployed</span>
+                  <strong>{formatPrice(analysis.playbook.position_size.position_value)}</strong>
+                </div>
+                <div className="stock-info-row">
+                  <span>Capital at risk (if stopped out)</span>
+                  <strong className="dn">
+                    {formatPrice(analysis.playbook.position_size.capital_at_risk)}
+                    <small style={{ marginLeft: 5, fontWeight: 500, opacity: 0.8 }}>
+                      (budget {formatPrice(analysis.playbook.position_size.risk_budget)} · {analysis.playbook.position_size.risk_pct}% of {formatPrice(analysis.playbook.position_size.capital)})
+                    </small>
+                  </strong>
+                </div>
+                <div className="stock-info-row">
+                  <span>Cash remaining (not deployed)</span>
+                  <strong>{formatPrice(analysis.playbook.position_size.cash_remaining)}</strong>
+                </div>
+                <p className="playbook-rule-note">
+                  Sized from {analysis.playbook.position_size_entry_label} {formatPrice(analysis.playbook.position_size.entry)} with
+                  stop {formatPrice(analysis.playbook.position_size.stop)} ({formatPrice(analysis.playbook.position_size.risk_per_share)}/share at risk).
+                  Cash deployed is not the amount at risk — only {formatPrice(analysis.playbook.position_size.capital_at_risk)} is
+                  lost if the stop is hit.
+                  {analysis.playbook.position_size.warning ? ` ${analysis.playbook.position_size.warning}` : ""}
+                </p>
+              </>
+            )}
           </article>
 
           <article className="playbook-card is-avg">
@@ -1575,6 +1609,18 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
                               <td>{dealVal(deal, ["role", "personCategory", "category"])}</td>
                               <td className={sideUpper.includes("BUY") ? "up" : sideUpper.includes("SELL") ? "dn" : ""}>
                                 {side}
+                                {deal.is_transfer === true && (
+                                  <span
+                                    className="research-source-tag is-filing"
+                                    style={{ marginLeft: 6 }}
+                                    title={String(
+                                      deal.transfer_note ??
+                                        "Matched buy/sell pair (same qty & price, same day) — likely an inter-fund transfer, not net buying/selling."
+                                    )}
+                                  >
+                                    Transfer
+                                  </span>
+                                )}
                               </td>
                               <td>{formatDealQty(deal.quantity ?? deal.qty)}</td>
                               <td>{formatDealPrice(deal.price ?? deal.tradePrice ?? deal.trade_price)}</td>

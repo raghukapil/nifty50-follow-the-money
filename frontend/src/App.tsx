@@ -790,6 +790,7 @@ export default function App() {
         <>
           <FlowField
             indexLabel={selectedIndexMeta.label}
+            indexNetFlowCr={netFlow}
             sectors={sortedSectors}
             stocks={stocks}
             focusSector={focusSector}
@@ -1269,7 +1270,15 @@ export default function App() {
 
       <footer>
         Quotes via {snapshot?.source || "backend stream"} · {stocks.length} constituents in{" "}
-        {selectedIndexMeta.label} ({activeTimeframeLabel.toLowerCase()}).
+        {selectedIndexMeta.label} ({activeTimeframeLabel.toLowerCase()}).{" "}
+        <a
+          href="https://github.com/raghukapil/nifty50-follow-the-money/blob/main/METHODOLOGY.md"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          Methodology
+        </a>{" "}
+        · Not investment advice — flow figures are estimates, not exchange-reported net buying or selling.
       </footer>
 
       <StockDrawer
