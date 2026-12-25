@@ -2,7 +2,8 @@ import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useSta
 import { FiiDiiFlowChart, SectorAnalyticsChart } from "./components/AnalyticsCharts";
 import FlowField from "./components/FlowField";
 import StockDrawer from "./components/StockDrawer";
-import { FlowSnapshot, IndexKey, IndexMeta, InstitutionalSummary, StockFlow } from "./types";
+import SwingSuggestions from "./components/SwingSuggestions";
+import { FlowSnapshot, IndexKey, IndexMeta, InstitutionalSummary, StockFlow, SwingSuggestionsResponse } from "./types";
 import { formatCr, formatPct } from "./utils/format";
 
 const API_BASE = (import.meta.env.VITE_API_BASE || "http://localhost:8000").replace(/\/+$/, "");
@@ -168,6 +169,10 @@ export default function App() {
   const [stockSort, setStockSort] = useState<StockSortKey>("flow");
   const [showAllStocks, setShowAllStocks] = useState<boolean>(false);
 
+  const [suggestions, setSuggestions] = useState<SwingSuggestionsResponse | null>(null);
+  const [suggestionsStatus, setSuggestionsStatus] = useState<"idle" | "loading" | "ready" | "error">("idle");
+  const [suggestionsError, setSuggestionsError] = useState<string | null>(null);
+
   const prevTodaySelectionRef = useRef<{ index: IndexKey; timeframe: TimeframeKey }>({
     index: "NIFTY 50",
     timeframe: "today",
@@ -207,6 +212,28 @@ export default function App() {
       })
       .finally(() => setLoadingInst(false));
   }, []);
+
+  const fetchSuggestions = useCallback((index: IndexKey) => {
+    setSuggestionsStatus("loading");
+    setSuggestionsError(null);
+    fetch(`${API_BASE}/api/swing/suggestions?index=${encodeURIComponent(index)}`)
+      .then((r) => {
+        if (!r.ok) throw new Error(`Swing suggestions request failed (${r.status}).`);
+        return r.json();
+      })
+      .then((data: SwingSuggestionsResponse) => {
+        setSuggestions(data);
+        setSuggestionsStatus("ready");
+      })
+      .catch((err: unknown) => {
+        setSuggestionsError(err instanceof Error ? err.message : "Could not load swing suggestions.");
+        setSuggestionsStatus("error");
+      });
+  }, []);
+
+  useEffect(() => {
+    fetchSuggestions(selectedIndex);
+  }, [selectedIndex, fetchSuggestions]);
 
   useEffect(() => {
     const timer = window.setInterval(() => fetchInstitutional(false), 900_000);
@@ -1102,6 +1129,7 @@ export default function App() {
                   </div>
                   <FlowField
                     indexLabel={selectedIndexMeta.label}
+                    indexNetFlowCr={netFlow}
                     sectors={sortedSectors}
                     stocks={stocks}
                     focusSector={focusSector}
@@ -1174,6 +1202,15 @@ export default function App() {
                   onToggleSector={handleToggleSector}
                 />
                 <FiiDiiFlowChart history={fiiDiiHistory} />
+
+                {/* Swing Suggestions */}
+                <SwingSuggestions
+                  data={suggestions}
+                  status={suggestionsStatus}
+                  error={suggestionsError}
+                  onOpenStock={handleTileClick}
+                  onRefresh={() => fetchSuggestions(selectedIndex)}
+                />
 
                 {/* Strongest Currents Stock Screener */}
                 <section className="glass-panel card-pad col-12" id="stock-screener">
