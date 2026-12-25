@@ -275,6 +275,10 @@ def build_features(
 
     nifty_map = _build_nifty_lookup(nifty_candles)
     mkt_up: List[bool] = [True] * n
+    # True only when the Nifty comparison is backed by real Nifty candles.
+    # When no Nifty history is available the engine used to silently default
+    # the market filter to ON; callers must check mkt_known before trusting it.
+    mkt_known: bool = bool(nifty_map)
     rs63: List[Optional[float]] = [None] * n
     last_known_mkt = True
     last_known_nroc: Optional[float] = None
@@ -337,6 +341,7 @@ def build_features(
         "nr7": nr7,
         "inside": inside,
         "mkt_up": mkt_up,
+        "mkt_known": mkt_known,
         "rs63": rs63,
         "uptrend": uptrend,
     }
@@ -751,6 +756,7 @@ def setup_state(f: Dict[str, Any]) -> Dict[str, Any]:
         "tight": bool(tight),
         "near_high": near,
         "mkt_up": bool(f["mkt_up"][i]),
+        "mkt_up_known": bool(f.get("mkt_known", True)),
     }
     if trend and near and tight:
         trig = hh10 + 0.05

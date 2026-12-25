@@ -20,7 +20,8 @@ from pydantic import BaseModel, Field
 from flow_engine import INDICES_CONFIG, SECTOR_MAP, build_flow_snapshot
 from nse_client import NSEClient, dedupe_deals, format_nse_error, mark_transfer_pairs, normalize_deal_record
 from stock_advisor import build_stock_analysis
-from swing_engine import trades_for_symbol
+from swing_engine import CANDIDATE_EXIT, CANDIDATE_STRAT, trades_for_symbol
+from suggestions import nifty_regime, sort_suggestions, suggestion_row
 from technicals import (
     compute_moving_averages,
     compute_resistance_zones,
@@ -1018,6 +1019,99 @@ async def get_stock_deals(symbol: str, refresh: bool = False) -> Dict[str, Any]:
     if normalized not in known_symbols:
         raise HTTPException(status_code=404, detail="Stock is not part of a supported index.")
     return await _get_cached_symbol_deals(normalized, force=refresh)
+
+
+MAX_SUGGESTION_SYMBOLS = 120
+
+
+def _compute_suggestion_rows(
+    symbols: List[str],
+    dailies: Dict[str, Any],
+    nifty_raw: Any,
+    snap_stocks: Dict[str, Any],
+    sectors: Dict[str, str],
+) -> tuple[List[Dict[str, Any]], List[str]]:
+    """CPU-bound part of the suggestions endpoint (runs in a thread)."""
+    rows: List[Dict[str, Any]] = []
+    missing: List[str] = []
+    for sym in symbols:
+        daily = dailies.get(sym)
+        if not daily:
+            missing.append(sym)
+            continue
+        swing = trades_for_symbol(symbol=sym, daily_candles=daily, nifty_candles=nifty_raw)
+        snap_row = snap_stocks.get(sym) or {}
+        price = snap_row.get("price")
+        row = suggestion_row(
+            symbol=sym,
+            name=snap_row.get("name"),
+            sector=sectors.get(sym),
+            swing=swing,
+            current_price=float(price) if price else None,
+            live_price=bool(price),
+        )
+        if row is not None:
+            rows.append(row)
+    return rows, missing
+
+
+@app.get("/api/swing/suggestions")
+async def get_swing_suggestions(index: str = "NIFTY 50") -> Dict[str, Any]:
+    """Home-page swing suggestions for one index (default VCP strategy).
+
+    Aggregates the per-stock swing engine over every constituent and
+    returns only stocks with an actionable suggestion (OPEN or SETUP
+    READY). Live risk:reward and trigger distance are measured from the
+    current snapshot price, not the previous close.
+    """
+    norm = index.strip().upper().replace("_", " ")
+    if norm == "NIFTY BANK":
+        norm = "BANK NIFTY"
+    cfg = next((c for c in INDICES_CONFIG if c["key"] == norm), None)
+    if cfg is None:
+        raise HTTPException(status_code=404, detail="Unknown index.")
+    symbols = list(cfg["sectors"].keys())
+    if not symbols:
+        raise HTTPException(status_code=404, detail=f"No constituents configured for {norm}.")
+    if len(symbols) > MAX_SUGGESTION_SYMBOLS:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"{norm} has {len(symbols)} constituents; suggestions are "
+                f"limited to {MAX_SUGGESTION_SYMBOLS} per request."
+            ),
+        )
+
+    snap = index_snapshots.get(cfg["key"]) or {}
+    snap_stocks = {s["symbol"]: s for s in snap.get("stocks", []) if s.get("symbol")}
+
+    # Warm the Nifty cache with the first symbol so the remaining
+    # daily fetches reuse it instead of each re-fetching ^NSEI.
+    _, first_daily, nifty_raw = await _get_cached_daily_and_nifty(
+        symbols[0], include_intraday=False
+    )
+    rest = await asyncio.gather(
+        *[_get_cached_daily_and_nifty(sym, include_intraday=False) for sym in symbols[1:]]
+    )
+    dailies: Dict[str, Any] = {symbols[0]: first_daily}
+    for sym, (_, daily, _) in zip(symbols[1:], rest):
+        dailies[sym] = daily
+
+    rows, missing = await asyncio.to_thread(
+        _compute_suggestion_rows, symbols, dailies, nifty_raw, snap_stocks, cfg["sectors"]
+    )
+
+    return {
+        "index": cfg["key"],
+        "strategy": CANDIDATE_STRAT,
+        "exit": CANDIDATE_EXIT,
+        "as_of_ist": datetime.now(IST).isoformat(timespec="seconds"),
+        "regime": nifty_regime(nifty_raw),
+        "suggestions": sort_suggestions(rows),
+        "total_checked": len(symbols),
+        "no_setup_count": len(symbols) - len(rows) - len(missing),
+        "missing_data": missing,
+    }
 
 
 @app.get("/api/stocks/{symbol}/swing")

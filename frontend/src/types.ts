@@ -348,6 +348,10 @@ export interface SwingSetupState {
   tight: boolean;
   near_high: boolean;
   mkt_up: boolean;
+  // False when the market-filter value is not backed by real Nifty
+  // candles (Nifty history unavailable) — the pill must show "unknown",
+  // not default to ON. Absent on older payloads; treat as known.
+  mkt_up_known?: boolean;
   trigger?: number;
   stop?: number;
   target?: number;
@@ -394,6 +398,44 @@ export interface SwingTradesData {
   strategies: string[];
   exits: Record<string, string>;
   note?: string;
+}
+
+export interface SwingSuggestion {
+  symbol: string;
+  name: string;
+  sector: string | null;
+  status: "OPEN" | "SETUP READY";
+  entry: number;
+  stop: number;
+  target: number;
+  trigger: number | null;
+  current_price: number | null;
+  live_price: boolean;
+  dist_pct: number | null;
+  live_rr: number | null;
+  below_stop: boolean;
+  rs63: number | null;
+  atr_pct: number | null;
+  win_rate: number | null;
+  trades: number;
+  opened_on: string | null;
+}
+
+export interface SwingSuggestionsResponse {
+  index: string;
+  strategy: string;
+  exit: string;
+  as_of_ist: string;
+  regime: {
+    close: number | null;
+    dma200: number | null;
+    above: boolean | null;
+    as_of: string | null;
+  };
+  suggestions: SwingSuggestion[];
+  total_checked: number;
+  no_setup_count: number;
+  missing_data: string[];
 }
 
 export interface StockAnalysisData {

@@ -1135,11 +1135,17 @@ export default function StockDrawer({ stock, quoteSource, quoteUpdatedAt, timefr
                               )}
                               {swingData.candidate && <span className="swing-cand-badge">★ Core System</span>}
                             </div>
-                            <div className={`swing-mkt-pill ${swingData.state.mkt_up ? "up" : "dn"}`}>
-                              {swingData.state.mkt_up
-                                ? "Market filter ON (Nifty > 200-DMA)"
-                                : "Market filter OFF (Nifty < 200-DMA): wait"}
-                            </div>
+                            {swingData.state.mkt_up_known === false ? (
+                              <div className="swing-mkt-pill unknown">
+                                Market filter unknown (no Nifty data)
+                              </div>
+                            ) : (
+                              <div className={`swing-mkt-pill ${swingData.state.mkt_up ? "up" : "dn"}`}>
+                                {swingData.state.mkt_up
+                                  ? "Market filter ON (Nifty > 200-DMA)"
+                                  : "Market filter OFF (Nifty < 200-DMA): wait"}
+                              </div>
+                            )}
                           </div>
                         )}
 
