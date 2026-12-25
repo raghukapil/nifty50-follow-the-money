@@ -1,5 +1,44 @@
 [
   {
+    "date": "2026-12-17",
+    "fii_buy": 14220.8,
+    "fii_sell": 12748.14,
+    "fii_net": 1472.66,
+    "dii_buy": 15790.01,
+    "dii_sell": 14439.52,
+    "dii_net": 1350.49,
+    "total_buy": 30010.81,
+    "total_sell": 27187.66,
+    "total_net": 2823.15,
+    "source": "NSE"
+  },
+  {
+    "date": "2026-12-14",
+    "fii_buy": 15806.22,
+    "fii_sell": 14064.23,
+    "fii_net": 1741.99,
+    "dii_buy": 14303.37,
+    "dii_sell": 13491.04,
+    "dii_net": 812.33,
+    "total_buy": 30109.59,
+    "total_sell": 27555.27,
+    "total_net": 2554.32,
+    "source": "NSE"
+  },
+  {
+    "date": "2026-12-11",
+    "fii_buy": 13120.61,
+    "fii_sell": 13565.06,
+    "fii_net": -444.45,
+    "dii_buy": 15314.1,
+    "dii_sell": 14041.78,
+    "dii_net": 1272.32,
+    "total_buy": 28434.71,
+    "total_sell": 27606.84,
+    "total_net": 827.87,
+    "source": "NSE"
+  },
+  {
     "date": "2026-12-07",
     "fii_buy": 12305.21,
     "fii_sell": 11621.57,
