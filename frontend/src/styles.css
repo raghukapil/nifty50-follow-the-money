@@ -320,26 +320,14 @@ a:focus-visible {
   box-shadow: 0 0 0 5px var(--primary-soft);
 }
 
-/* Warm highlighter — key points only (ported from the review prototype) */
 ::selection {
   background: var(--highlight);
   color: var(--highlight-ink);
 }
 
-mark,
-.key-mark {
-  background: var(--highlight);
-  color: var(--highlight-ink);
-  padding: 0.04em 0.34em;
-  border-radius: 6px;
-  font-weight: 800;
-  -webkit-box-decoration-break: clone;
-  box-decoration-break: clone;
-}
-
 /* Key points summary panel */
 .keypoints {
-  border: 1.5px solid var(--highlight-strong);
+  border: 1px solid var(--line-strong);
   border-radius: var(--radius-lg);
   padding: 24px 28px;
   margin: 0 2px 18px;
@@ -365,7 +353,7 @@ mark,
   height: 14px;
   flex: 0 0 14px;
   border-radius: 4px;
-  background: var(--highlight-strong);
+  background: var(--primary);
 }
 
 .keypoints-sub {
