@@ -274,20 +274,21 @@ export function FiiDiiFlowChart({ history }: FiiDiiFlowChartProps) {
   const hoveredRow = hoverIdx !== null ? cumulative[hoverIdx] ?? null : null;
 
   return (
-    <section className="card analytics-card">
+    <section className="card glass-panel card-pad analytics-card col-6">
       <div className="card-head">
-        <div>
+        <div className="card-title-group">
           <h2>FII &amp; DII Flow Trends</h2>
-          <span style={{ color: "var(--mute)", fontSize: 12.5 }}>
+          <p>
             {latestCum
               ? `${sorted.length} ${sorted.length === 1 ? "session" : "sessions"} · Cumulative Net ${formatCr(latestCum.cumTotal)}`
               : "Institutional cash flow dynamics"}
-          </span>
+          </p>
         </div>
 
         <div className="seg" role="group" aria-label="FII and DII chart mode">
           <button
             type="button"
+            className={mode === "daily" ? "active" : undefined}
             aria-pressed={mode === "daily"}
             onClick={() => setMode("daily")}
           >
@@ -295,6 +296,7 @@ export function FiiDiiFlowChart({ history }: FiiDiiFlowChartProps) {
           </button>
           <button
             type="button"
+            className={mode === "cumulative" ? "active" : undefined}
             aria-pressed={mode === "cumulative"}
             onClick={() => setMode("cumulative")}
           >
@@ -309,51 +311,34 @@ export function FiiDiiFlowChart({ history }: FiiDiiFlowChartProps) {
         </div>
       ) : (
         <>
-          <div
-            style={{
-              display: "flex",
-              flexWrap: "wrap",
-              gap: "12px",
-              alignItems: "center",
-              fontSize: 11.5,
-              color: "var(--mute)",
-              marginBottom: 8,
-            }}
-          >
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <i style={{ width: 9, height: 9, borderRadius: 3, background: FII_COLOR, display: "inline-block" }} />
-              FII Net
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <i style={{ width: 9, height: 9, borderRadius: 3, background: DII_COLOR, display: "inline-block" }} />
-              DII Net
-            </span>
-            <span style={{ display: "inline-flex", alignItems: "center", gap: 6 }}>
-              <i style={{ width: 12, height: 2.5, borderRadius: 2, background: "var(--in)", display: "inline-block" }} />
-              Combined Net
-            </span>
-          </div>
-
-          <div className="chart-svg-wrap" style={{ position: "relative", width: "100%" }}>
-            <svg
-              ref={svgRef}
-              viewBox={`0 0 ${W} ${H}`}
-              style={{ width: "100%", height: "auto", display: "block", overflow: "visible", touchAction: "pan-y" }}
-              role="img"
-              aria-label={`FII and DII ${mode === "daily" ? "daily net" : "cumulative"} flow chart`}
-              onPointerMove={handlePointerMove}
-              onPointerLeave={() => setHoverIdx(null)}
-            >
-              <defs>
-                <linearGradient id="cumTotGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor="var(--in)" stopOpacity="0.28" />
-                  <stop offset="100%" stopColor="var(--in)" stopOpacity="0.02" />
-                </linearGradient>
-                <linearGradient id="cumFiiGrad" x1="0" y1="0" x2="0" y2="1">
-                  <stop offset="0%" stopColor={FII_COLOR} stopOpacity="0.18" />
-                  <stop offset="100%" stopColor={FII_COLOR} stopOpacity="0.01" />
-                </linearGradient>
-              </defs>
+          <div className="chart-box">
+            <div className="chart-svg-wrap" style={{ position: "relative", width: "100%" }}>
+              <svg
+                ref={svgRef}
+                viewBox={`0 0 ${W} ${H}`}
+                style={{ width: "100%", height: "auto", display: "block", overflow: "visible", touchAction: "pan-y" }}
+                role="img"
+                aria-label={`FII and DII ${mode === "daily" ? "daily net" : "cumulative"} flow chart`}
+                onPointerMove={handlePointerMove}
+                onPointerLeave={() => setHoverIdx(null)}
+              >
+                <defs>
+                  <linearGradient id="cumTotGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor="var(--in)" stopOpacity="0.34" />
+                    <stop offset="100%" stopColor="var(--in)" stopOpacity="0.01" />
+                  </linearGradient>
+                  <linearGradient id="cumFiiGrad" x1="0" y1="0" x2="0" y2="1">
+                    <stop offset="0%" stopColor={FII_COLOR} stopOpacity="0.24" />
+                    <stop offset="100%" stopColor={FII_COLOR} stopOpacity="0.01" />
+                  </linearGradient>
+                  <filter id="glowLineFii" x="-12%" y="-12%" width="124%" height="124%">
+                    <feGaussianBlur stdDeviation="2.4" result="blur" />
+                    <feMerge>
+                      <feMergeNode in="blur" />
+                      <feMergeNode in="SourceGraphic" />
+                    </feMerge>
+                  </filter>
+                </defs>
 
               {/* Y-axis gridlines & ₹ Cr labels */}
               {ticks.map((tk, idx) => {
@@ -499,8 +484,9 @@ export function FiiDiiFlowChart({ history }: FiiDiiFlowChartProps) {
                       d={cumPaths.fiiLine}
                       fill="none"
                       stroke={FII_COLOR}
-                      strokeWidth={2}
+                      strokeWidth={2.2}
                       strokeLinecap="round"
+                      filter="url(#glowLineFii)"
                       pointerEvents="none"
                     />
                     <path
@@ -515,8 +501,9 @@ export function FiiDiiFlowChart({ history }: FiiDiiFlowChartProps) {
                       d={cumPaths.totLine}
                       fill="none"
                       stroke="var(--in)"
-                      strokeWidth={2.75}
+                      strokeWidth={2.8}
                       strokeLinecap="round"
+                      filter="url(#glowLineFii)"
                       pointerEvents="none"
                     />
 
@@ -589,7 +576,7 @@ export function FiiDiiFlowChart({ history }: FiiDiiFlowChartProps) {
 
             {hoveredRow && (
               <div
-                className="chart-tooltip"
+                className="chart-tooltip glass-strong"
                 style={{
                   position: "absolute",
                   pointerEvents: "none",
@@ -670,6 +657,21 @@ export function FiiDiiFlowChart({ history }: FiiDiiFlowChartProps) {
                 </div>
               </div>
             )}
+            </div>
+          </div>
+          <div className="chart-legend">
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: FII_COLOR }} />
+              FII Net
+            </span>
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: DII_COLOR }} />
+              DII Net
+            </span>
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: "var(--in)" }} />
+              Combined Net
+            </span>
           </div>
         </>
       )}
@@ -776,6 +778,187 @@ export function SectorAnalyticsChart({
   const xZero = xMap(0);
   const yZero = yMap(0);
 
+  // Greedy collision-free label placement for Momentum Map bubbles
+  const momentumBubbles = useMemo(() => {
+    const items = enrichedSectors.map(({ sector, totalTurnover }) => {
+      const cx = xMap(sector.avg_change_pct);
+      const cy = yMap(sector.net_flow_cr);
+      const metric = totalTurnover > 0 ? totalTurnover : sector.stock_count;
+      const r = 9 + Math.sqrt(metric / momentumScale.maxMetric) * 16;
+      const shortLabel =
+        sector.name.length > 13 ? `${sector.name.slice(0, 12)}…` : sector.name;
+      return { sector, cx, cy, r, shortLabel };
+    });
+
+    // Sort larger bubbles first so smaller nearby bubbles adapt around them
+    const ordered = [...items].sort((a, b) => b.r - a.r);
+
+    // Reserve corner quadrant label zones so sector labels don't collide with them
+    const placedBoxes: Array<{ x1: number; y1: number; x2: number; y2: number }> = [
+      { x1: M.left + 4, y1: M.top + 2, x2: M.left + 112, y2: M.top + 20 },
+      { x1: W - M.right - 118, y1: M.top + 2, x2: W - M.right - 4, y2: M.top + 20 },
+      { x1: M.left + 4, y1: H - M.bottom - 20, x2: M.left + 124, y2: H - M.bottom - 2 },
+      { x1: W - M.right - 108, y1: H - M.bottom - 20, x2: W - M.right - 4, y2: H - M.bottom - 2 },
+    ];
+
+    const labelMap = new Map<
+      string,
+      { lx: number; ly: number; anchor: "start" | "middle" | "end" }
+    >();
+
+    for (const item of ordered) {
+      const labelW = Math.max(40, item.shortLabel.length * 6.1 + 6);
+      const labelH = 13;
+
+      const candidates: Array<{
+        lx: number;
+        ly: number;
+        anchor: "start" | "middle" | "end";
+        box: { x1: number; y1: number; x2: number; y2: number };
+      }> = [
+        {
+          lx: item.cx,
+          ly: item.cy - item.r - 6,
+          anchor: "middle",
+          box: {
+            x1: item.cx - labelW / 2,
+            y1: item.cy - item.r - 6 - labelH,
+            x2: item.cx + labelW / 2,
+            y2: item.cy - item.r - 4,
+          },
+        },
+        {
+          lx: item.cx,
+          ly: item.cy + item.r + 13,
+          anchor: "middle",
+          box: {
+            x1: item.cx - labelW / 2,
+            y1: item.cy + item.r + 2,
+            x2: item.cx + labelW / 2,
+            y2: item.cy + item.r + 15,
+          },
+        },
+        {
+          lx: item.cx + item.r + 6,
+          ly: item.cy + 3.5,
+          anchor: "start",
+          box: {
+            x1: item.cx + item.r + 5,
+            y1: item.cy - 7,
+            x2: item.cx + item.r + 6 + labelW,
+            y2: item.cy + 6,
+          },
+        },
+        {
+          lx: item.cx - item.r - 6,
+          ly: item.cy + 3.5,
+          anchor: "end",
+          box: {
+            x1: item.cx - item.r - 6 - labelW,
+            y1: item.cy - 7,
+            x2: item.cx - item.r - 5,
+            y2: item.cy + 6,
+          },
+        },
+        {
+          lx: item.cx + item.r * 0.75 + 4,
+          ly: item.cy - item.r * 0.75 - 3,
+          anchor: "start",
+          box: {
+            x1: item.cx + item.r * 0.75 + 4,
+            y1: item.cy - item.r * 0.75 - 14,
+            x2: item.cx + item.r * 0.75 + 4 + labelW,
+            y2: item.cy - item.r * 0.75 - 1,
+          },
+        },
+        {
+          lx: item.cx - item.r * 0.75 - 4,
+          ly: item.cy - item.r * 0.75 - 3,
+          anchor: "end",
+          box: {
+            x1: item.cx - item.r * 0.75 - 4 - labelW,
+            y1: item.cy - item.r * 0.75 - 14,
+            x2: item.cx - item.r * 0.75 - 4,
+            y2: item.cy - item.r * 0.75 - 1,
+          },
+        },
+        {
+          lx: item.cx + item.r * 0.75 + 4,
+          ly: item.cy + item.r * 0.75 + 11,
+          anchor: "start",
+          box: {
+            x1: item.cx + item.r * 0.75 + 4,
+            y1: item.cy + item.r * 0.75,
+            x2: item.cx + item.r * 0.75 + 4 + labelW,
+            y2: item.cy + item.r * 0.75 + 13,
+          },
+        },
+        {
+          lx: item.cx - item.r * 0.75 - 4,
+          ly: item.cy + item.r * 0.75 + 11,
+          anchor: "end",
+          box: {
+            x1: item.cx - item.r * 0.75 - 4 - labelW,
+            y1: item.cy + item.r * 0.75,
+            x2: item.cx - item.r * 0.75 - 4,
+            y2: item.cy + item.r * 0.75 + 13,
+          },
+        },
+      ];
+
+      let best = candidates[0];
+      let bestPenalty = Infinity;
+
+      for (const cand of candidates) {
+        let penalty = 0;
+        const { x1, y1, x2, y2 } = cand.box;
+
+        // Out-of-plot penalty
+        if (x1 < M.left + 2) penalty += (M.left + 2 - x1) * 40;
+        if (x2 > W - M.right - 2) penalty += (x2 - (W - M.right - 2)) * 40;
+        if (y1 < M.top + 2) penalty += (M.top + 2 - y1) * 40;
+        if (y2 > H - M.bottom - 2) penalty += (y2 - (H - M.bottom - 2)) * 40;
+
+        // Overlap with previously placed labels & corner tags
+        for (const pb of placedBoxes) {
+          const ox = Math.max(0, Math.min(x2, pb.x2) - Math.max(x1, pb.x1));
+          const oy = Math.max(0, Math.min(y2, pb.y2) - Math.max(y1, pb.y1));
+          if (ox > 0 && oy > 0) {
+            penalty += ox * oy + 500;
+          }
+        }
+
+        // Overlap with other sector bubbles
+        for (const other of items) {
+          if (other.sector.name === item.sector.name) continue;
+          const nearX = Math.max(x1, Math.min(other.cx, x2));
+          const nearY = Math.max(y1, Math.min(other.cy, y2));
+          const dist = Math.hypot(other.cx - nearX, other.cy - nearY);
+          if (dist < other.r + 3) {
+            penalty += (other.r + 3 - dist) * 60 + 250;
+          }
+        }
+
+        if (penalty < bestPenalty) {
+          bestPenalty = penalty;
+          best = cand;
+        }
+      }
+
+      placedBoxes.push(best.box);
+      labelMap.set(item.sector.name, {
+        lx: best.lx,
+        ly: best.ly,
+        anchor: best.anchor,
+      });
+    }
+
+    return items.map((item) => ({
+      ...item,
+      labelPos: labelMap.get(item.sector.name)!,
+    }));
+  }, [enrichedSectors, momentumScale]);
+
   // Flow Balance geometry
   const balanceH = Math.max(268, sortedByFlow.length * 28 + 38);
   const bLeft = 128;
@@ -824,11 +1007,11 @@ export function SectorAnalyticsChart({
   );
 
   return (
-    <section className="card analytics-card">
+    <section className="card glass-panel card-pad analytics-card col-6">
       <div className="card-head">
-        <div>
+        <div className="card-title-group">
           <h2>Sector Momentum &amp; Flow</h2>
-          <span style={{ color: "var(--mute)", fontSize: 12.5 }}>
+          <p>
             {focusSector ? (
               <>
                 Filtered: <strong style={{ color: "var(--hi)" }}>{focusSector}</strong>{" "}
@@ -850,12 +1033,13 @@ export function SectorAnalyticsChart({
             ) : (
               `${sectors.length} sectors · Click any sector to filter`
             )}
-          </span>
+          </p>
         </div>
 
         <div className="seg" role="group" aria-label="Sector analytics view">
           <button
             type="button"
+            className={mode === "momentum" ? "active" : undefined}
             aria-pressed={mode === "momentum"}
             onClick={() => setMode("momentum")}
           >
@@ -863,6 +1047,7 @@ export function SectorAnalyticsChart({
           </button>
           <button
             type="button"
+            className={mode === "balance" ? "active" : undefined}
             aria-pressed={mode === "balance"}
             onClick={() => setMode("balance")}
           >
@@ -876,12 +1061,14 @@ export function SectorAnalyticsChart({
           Waiting for sector flow data…
         </div>
       ) : (
-        <div
-          ref={wrapRef}
-          className="chart-svg-wrap"
-          style={{ position: "relative", width: "100%" }}
-          onPointerLeave={() => setHoveredSector(null)}
-        >
+        <>
+          <div className="chart-box">
+            <div
+              ref={wrapRef}
+              className="chart-svg-wrap"
+              style={{ position: "relative", width: "100%" }}
+              onPointerLeave={() => setHoveredSector(null)}
+            >
           {mode === "momentum" ? (
             <svg
               viewBox={`0 0 ${W} ${H}`}
@@ -981,11 +1168,7 @@ export function SectorAnalyticsChart({
               </text>
 
               {/* Sector bubbles */}
-              {enrichedSectors.map(({ sector, totalTurnover }) => {
-                const cx = xMap(sector.avg_change_pct);
-                const cy = yMap(sector.net_flow_cr);
-                const metric = totalTurnover > 0 ? totalTurnover : sector.stock_count;
-                const r = 9 + Math.sqrt(metric / momentumScale.maxMetric) * 16;
+              {momentumBubbles.map(({ sector, cx, cy, r, shortLabel, labelPos }) => {
                 const isPos = sector.net_flow_cr >= 0;
                 const isFocused = focusSector === sector.name;
                 const isHovered = hoveredSector === sector.name;
@@ -994,8 +1177,6 @@ export function SectorAnalyticsChart({
                   (hoveredSector !== null && !isHovered && !isFocused);
 
                 const col = isPos ? "var(--in)" : "var(--out)";
-                const shortLabel =
-                  sector.name.length > 12 ? `${sector.name.slice(0, 11)}…` : sector.name;
 
                 return (
                   <g
@@ -1025,36 +1206,35 @@ export function SectorAnalyticsChart({
                     }}
                     onBlur={() => setHoveredSector(null)}
                   >
-                    {(isHovered || isFocused) && (
-                      <circle
-                        cx={cx}
-                        cy={cy}
-                        r={r + 5}
-                        fill="none"
-                        stroke={isFocused ? "var(--hi)" : col}
-                        strokeOpacity={0.5}
-                        strokeWidth={2}
-                      />
-                    )}
+                    <circle
+                      cx={cx}
+                      cy={cy}
+                      r={r + (isHovered || isFocused ? 5 : 3)}
+                      fill={isFocused ? "var(--hi)" : col}
+                      fillOpacity={isHovered || isFocused ? 0.16 : 0.08}
+                      stroke={isHovered || isFocused ? (isFocused ? "var(--hi)" : col) : "none"}
+                      strokeOpacity={0.5}
+                      strokeWidth={isHovered || isFocused ? 1.8 : 0}
+                    />
                     <circle
                       cx={cx}
                       cy={cy}
                       r={r}
                       fill={col}
-                      fillOpacity={isHovered || isFocused ? 0.36 : 0.24}
+                      fillOpacity={isHovered || isFocused ? 0.44 : 0.32}
                       stroke={isFocused ? "var(--hi)" : col}
-                      strokeWidth={isFocused ? 2.5 : isHovered ? 2.2 : 1.5}
+                      strokeWidth={isFocused ? 2.5 : isHovered ? 2.2 : 1.6}
                       style={{
                         transformBox: "fill-box",
                         transformOrigin: "center",
-                        transform: isHovered ? "scale(1.14)" : "scale(1)",
+                        transform: isHovered ? "scale(1.12)" : "scale(1)",
                         transition: "transform 0.2s cubic-bezier(0.2, 0.8, 0.2, 1), fill-opacity 0.2s ease",
                       }}
                     />
                     <text
-                      x={cx}
-                      y={cy - r - 16 < M.top + 20 ? cy + r + 13 : cy - r - 5}
-                      textAnchor="middle"
+                      x={labelPos.lx}
+                      y={labelPos.ly}
+                      textAnchor={labelPos.anchor}
                       fontSize="10"
                       fontWeight={isFocused || isHovered ? 700 : 600}
                       fill="var(--ink)"
@@ -1193,7 +1373,7 @@ export function SectorAnalyticsChart({
 
           {hoveredEntry && (
             <div
-              className="chart-tooltip"
+              className="chart-tooltip glass-strong"
               style={{
                 position: "absolute",
                 pointerEvents: "none",
@@ -1275,7 +1455,23 @@ export function SectorAnalyticsChart({
               </div>
             </div>
           )}
-        </div>
+            </div>
+          </div>
+          <div className="chart-legend">
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: "var(--in)" }} />
+              Net Inflow
+            </span>
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: "var(--out)" }} />
+              Net Outflow
+            </span>
+            <span className="legend-item">
+              <span className="legend-dot" style={{ background: "var(--hi)" }} />
+              Focused Sector
+            </span>
+          </div>
+        </>
       )}
     </section>
   );

@@ -462,21 +462,22 @@ export default function FlowField({
       }
 
       if (W > 0 && H > 0 && stks.length > 0 && secs.length > 0) {
+        const xsNarrow = W < 440;
         const sm = W < 620;
-        const iw = sm ? 72 : 122;
-        L.secW = sm ? 104 : 154;
+        const iw = xsNarrow ? 64 : sm ? 76 : 122;
+        L.secW = xsNarrow ? 92 : sm ? 108 : 154;
         L.secH = sm ? 38 : 44;
-        L.stockW = sm ? 96 : 162;
+        L.stockW = xsNarrow ? 88 : sm ? 104 : 162;
 
         const n = stks.length;
-        const top = 34;
+        const top = 32;
         const gap = n > 1 ? (H - top - 52) / (n - 1) : 0;
         L.stockH = n > 1 ? Math.min(32, Math.max(22, gap - 6)) : 32;
         L.stY = stks.map((_, i) => (n === 1 ? H / 2 : top + i * gap));
 
-        L.xi = sm ? 44 : 88;
-        L.xs = W * (sm ? 0.43 : 0.465);
-        L.xr = W - (sm ? L.stockW + 8 : L.stockW + 16);
+        L.xi = xsNarrow ? 38 : sm ? 46 : 88;
+        L.xs = W * (xsNarrow ? 0.42 : sm ? 0.44 : 0.465);
+        L.xr = W - (xsNarrow ? L.stockW + 6 : sm ? L.stockW + 10 : L.stockW + 16);
 
         const secCurMap = new Map<string, number>();
         const secTgtMap = new Map<string, number>();
@@ -794,7 +795,7 @@ export default function FlowField({
   }, [hoverTooltip]);
 
   return (
-    <div className="field">
+    <div className="field flowfield-wrap">
       <canvas
         ref={canvasRef}
         aria-label="Animated flow of money from the index to sectors to stocks"
@@ -802,7 +803,7 @@ export default function FlowField({
       />
 
       {hoverTooltip && (
-        <div className="flow-tooltip" style={tooltipStyle}>
+        <div className="flow-tooltip glass-strong" style={tooltipStyle}>
           {hoverTooltip.kind === "sector" ? (
             <>
               <div style={{ fontWeight: 700, fontSize: 12.5, marginBottom: 4, color: "var(--ink)" }}>
@@ -880,9 +881,9 @@ export default function FlowField({
         </div>
       )}
 
-      <div className="hint">
-        Tap a sector or stock to follow its current
-        {isPaused ? " · Flow paused (market closed)" : ""}
+      <div className="hint flow-hint glass-strong">
+        Click a sector to focus · Click a stock to inspect
+        {isPaused ? " · Flow paused" : ""}
       </div>
     </div>
   );
