@@ -126,26 +126,20 @@ export default function SwingSuggestions({ data, status, error, onOpenStock, onR
                   )}
                 </span>
                 <span className="sugg-num">
-                  <span className="key-mark">
-                    {row.status === "SETUP READY" ? `above ${formatPrice(row.entry)}` : formatPrice(row.entry)}
-                  </span>
+                  {row.status === "SETUP READY" ? `above ${formatPrice(row.entry)}` : formatPrice(row.entry)}
                 </span>
                 <span className="sugg-num">
-                  <span className="key-mark">{formatPrice(row.stop)}</span>
+                  {formatPrice(row.stop)}
                 </span>
                 <span className="sugg-num">
-                  <span className="key-mark">{formatPrice(row.target)}</span>
+                  {formatPrice(row.target)}
                 </span>
                 <span className="sugg-num">
-                  <span className="key-mark">
-                    {row.current_price != null ? formatPrice(row.current_price) : "—"}
-                  </span>
+                  {row.current_price != null ? formatPrice(row.current_price) : "—"}
                   {!row.live_price && <i className="sugg-sub"> last close</i>}
                 </span>
                 <span className={`sugg-num ${poor ? "sugg-poor" : ""}`}>
-                  <span className="key-mark">
-                    {row.live_rr != null ? `${row.live_rr.toFixed(2)}:1` : "—"}
-                  </span>
+                  {row.live_rr != null ? `${row.live_rr.toFixed(2)}:1` : "—"}
                   {poor && <i className="sugg-sub"> poor</i>}
                   {row.below_stop && <i className="sugg-sub"> below stop</i>}
                 </span>

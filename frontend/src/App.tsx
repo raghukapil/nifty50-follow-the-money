@@ -480,6 +480,8 @@ export default function App() {
   );
 
   const topSectorLabel = sortedSectors[0]?.name || selectedIndex;
+  const bottomSectorLabel =
+    sortedSectors[sortedSectors.length - 1]?.name || selectedIndex;
   const activeTimeframeLabel =
     TIMEFRAMES.find((t) => t.key === timeframe)?.label ?? "Today";
 
@@ -980,8 +982,17 @@ export default function App() {
             <div>
               <div className="hero-eyebrow">NSE Institutional &amp; Constituent Money-Flow Terminal</div>
               <h1 className="hero-title">
-                Positive pressure is highest in <mark className="key-mark">{topSectorLabel}</mark>{" "}
-                <span>{activeTimeframeLabel.toLowerCase()}</span>
+                {netFlow >= 0 ? (
+                  <>
+                    Positive pressure is highest in {topSectorLabel}{" "}
+                    <span>{activeTimeframeLabel.toLowerCase()}</span>
+                  </>
+                ) : (
+                  <>
+                    Money is flowing out — heaviest in {bottomSectorLabel}{" "}
+                    <span>{activeTimeframeLabel.toLowerCase()}</span>
+                  </>
+                )}
               </h1>
               <p className="hero-sub">
                 Estimated pressure is calculated from traded value and each close price’s position in its high–low range, then grouped by sector and stock.
@@ -1028,14 +1039,12 @@ export default function App() {
                 <span className="chip">{snapshot?.source || "waiting for source"}</span>
               </div>
               <div className="kpi-value">
-                <span className="key-mark">
-                  {snapshot?.index
-                    ? snapshot.index.price.toLocaleString("en-IN", {
-                        minimumFractionDigits: 2,
-                        maximumFractionDigits: 2,
-                      })
-                    : "—"}
-                </span>
+                {snapshot?.index
+                  ? snapshot.index.price.toLocaleString("en-IN", {
+                      minimumFractionDigits: 2,
+                      maximumFractionDigits: 2,
+                    })
+                  : "—"}
               </div>
               <div className="kpi-foot">
                 <span
@@ -1069,7 +1078,7 @@ export default function App() {
                 </span>
               </div>
               <div className={`kpi-value ${netFlow >= 0 ? "delta-pos" : "delta-neg"}`}>
-                <span className="key-mark">{formatCr(netFlow)}</span>
+                {formatCr(netFlow)}
               </div>
               <div className="kpi-foot">
                 <span>
@@ -1616,7 +1625,7 @@ export default function App() {
                           <div
                             className={`inst-kpi-val ${latestDayInst.fii_net >= 0 ? "delta-pos" : "delta-neg"}`}
                           >
-                            <span className="key-mark">{formatCr(latestDayInst.fii_net)}</span>
+                            {formatCr(latestDayInst.fii_net)}
                           </div>
                           <div style={{ fontSize: 11.5, color: "var(--mute)", marginTop: 4 }}>
                             Buy {fmtPlainCr(latestDayInst.fii_buy)} · Sell {fmtPlainCr(latestDayInst.fii_sell)}
@@ -1628,7 +1637,7 @@ export default function App() {
                           <div
                             className={`inst-kpi-val ${latestDayInst.dii_net >= 0 ? "delta-pos" : "delta-neg"}`}
                           >
-                            <span className="key-mark">{formatCr(latestDayInst.dii_net)}</span>
+                            {formatCr(latestDayInst.dii_net)}
                           </div>
                           <div style={{ fontSize: 11.5, color: "var(--mute)", marginTop: 4 }}>
                             Buy {fmtPlainCr(latestDayInst.dii_buy)} · Sell {fmtPlainCr(latestDayInst.dii_sell)}
@@ -1640,7 +1649,7 @@ export default function App() {
                           <div
                             className={`inst-kpi-val ${latestDayInst.total_net >= 0 ? "delta-pos" : "delta-neg"}`}
                           >
-                            <span className="key-mark">{formatCr(latestDayInst.total_net)}</span>
+                            {formatCr(latestDayInst.total_net)}
                           </div>
                           <div style={{ fontSize: 11.5, color: "var(--mute)", marginTop: 4 }}>
                             Buy {fmtPlainCr(latestDayInst.total_buy)} · Sell {fmtPlainCr(latestDayInst.total_sell)}
@@ -1655,7 +1664,7 @@ export default function App() {
                             <div
                               className={`inst-kpi-val ${instTotals.total_net >= 0 ? "delta-pos" : "delta-neg"}`}
                             >
-                              <span className="key-mark">{formatCr(instTotals.total_net)}</span>
+                              {formatCr(instTotals.total_net)}
                             </div>
                             <div style={{ fontSize: 11.5, color: "var(--mute)", marginTop: 4 }}>
                               Buy {fmtPlainCr(instTotals.total_buy)} · Sell {fmtPlainCr(instTotals.total_sell)}
