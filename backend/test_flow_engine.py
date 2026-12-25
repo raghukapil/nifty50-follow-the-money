@@ -98,9 +98,71 @@ def test_compute_stock_flow_uses_meta_industry_fallback():
     assert other["sector"] == "OTHER"
 
 
+def test_duplicate_symbol_deduped_last_row_wins():
+    """Regression: ETERNAL appeared twice in the ranking with different
+    flows. One symbol => one row; the last (freshest) quote wins."""
+    snap = build_flow_snapshot([
+        {"symbol": "NIFTY 50", "lastPrice": 25280},
+        {"symbol": "ETERNAL", "price": 324.70, "prev_close": 324.60,
+         "day_low": 320.0, "day_high": 330.0, "volume": 5_000_000},
+        {"symbol": "ETERNAL", "price": 324.70, "prev_close": 325.50,
+         "day_low": 318.0, "day_high": 326.0, "volume": 9_000_000},
+    ], market_status="CLOSED")
+    assert [s["symbol"] for s in snap["stocks"]] == ["ETERNAL"]
+    assert snap["breadth"]["total"] == 1
+    assert snap["breadth"]["buy_pressure"] + snap["breadth"]["sell_pressure"] == 1
+    # Last row wins: prev_close 325.50 => negative day change. (The flow
+    # itself stays positive here because the close sits near the day high
+    # — MFM is about position in the range, not the day change.)
+    assert snap["stocks"][0]["change_pct"] < 0
+    assert snap["stocks"][0]["prev_close"] == 325.50
+
+
+def test_totals_reconcile_from_one_source():
+    """Header total, sector totals and stock list must all add up."""
+    rows = [{"symbol": "NIFTY 50", "lastPrice": 25280}]
+    for i in range(52):
+        rows.append({
+            "symbol": f"STK{i:02d}", "price": 100.0 + i, "prev_close": 100.0,
+            "day_low": 99.0, "day_high": 101.0 + i, "volume": 1_000_000,
+        })
+    snap = build_flow_snapshot(rows, market_status="CLOSED")
+    header = snap["breadth"]["net_flow_cr"]
+    assert header == round(sum(s["net_flow_cr"] for s in snap["all_sectors"]), 2)
+    assert header == round(sum(s["est_flow_cr"] for s in snap["stocks"]), 2)
+    assert snap["breadth"]["total"] == 52
+
+
+def test_change_pct_derived_from_price_and_prev_close():
+    """Regression: list showed +0.19% while the drawer showed -0.21% for
+    the same stock, because change_pct preferred the provider's pChange
+    while the rupee change came from price - prev_close. The % is now
+    derived from the displayed price / prev_close pair."""
+    row = compute_stock_flow({
+        "symbol": "DIVISLAB", "price": 12905.0, "prev_close": 12932.2,
+        "day_low": 12800.0, "day_high": 13060.0, "volume": 180000,
+        "pChange": 0.19,
+    })
+    assert row["change_pct"] == -0.21
+    assert (row["price"] - row["prev_close"] < 0) == (row["change_pct"] < 0)
+
+
+def test_change_pct_falls_back_to_provider_without_prev_close():
+    row = compute_stock_flow({
+        "symbol": "DIVISLAB", "price": 12905.0,
+        "day_low": 12800.0, "day_high": 13060.0, "volume": 180000,
+        "pChange": 0.19,
+    })
+    assert row["change_pct"] == 0.19
+
+
 if __name__ == "__main__":
     test_compute_stock_flow_positive_and_negative()
     test_build_flow_snapshot()
     test_nifty500_config_loaded()
     test_compute_stock_flow_uses_meta_industry_fallback()
+    test_duplicate_symbol_deduped_last_row_wins()
+    test_totals_reconcile_from_one_source()
+    test_change_pct_derived_from_price_and_prev_close()
+    test_change_pct_falls_back_to_provider_without_prev_close()
     print("ALL FLOW ENGINE TESTS PASSED")

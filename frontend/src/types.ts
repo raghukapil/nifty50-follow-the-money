@@ -331,6 +331,9 @@ export interface DealsSummary {
   net_buy_cr: number;
   net_sell_cr: number;
   net_value_cr: number;
+  /** Matched buy/sell pairs flagged as inter-fund transfers (excluded from the net sums above). */
+  transfer_count?: number;
+  transfer_value_cr?: number;
   latest_deal_date: string | null;
   promoter_activity: "NET_ACCUMULATION" | "NET_DISPOSAL" | "NONE" | string;
 }
@@ -427,6 +430,20 @@ export interface StockAnalysisData {
     risk_reward: number | null;
     tranche_plan: string;
     portfolio_cap: string;
+    position_size: {
+      capital: number;
+      risk_pct: number;
+      risk_budget: number;
+      entry: number;
+      stop: number;
+      risk_per_share: number;
+      qty: number;
+      position_value: number;
+      capital_at_risk: number;
+      cash_remaining: number;
+      warning: string | null;
+    } | null;
+    position_size_entry_label: string;
     averaging: {
       eligible: boolean;
       passed_count: number;
